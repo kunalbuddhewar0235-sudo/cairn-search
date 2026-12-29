@@ -370,6 +370,108 @@ fn redirect_loop_terminates_cleanly() {
     let _ = handle.join();
 }
 
+#[test]
+fn sitemap_discovery_and_conditional_get_304_skip_unchanged_pages() {
+    let site = start_demo_site().expect("demo site should start");
+    let mut engine = CairnEngine::new(None);
+    let cfg = CrawlConfig {
+        max_pages: 40,
+        max_depth: 3,
+        threads: 4,
+        politeness_delay: Duration::from_millis(2),
+        same_domain: true,
+        respect_robots: true,
+        discover_sitemaps: true,
+        ..CrawlConfig::default()
+    };
+
+    let first = engine.crawl(std::slice::from_ref(&site.base_url), &cfg);
+    assert!(first.pages_indexed >= 8);
+    assert!(
+        first.sitemap_urls_found >= 1,
+        "expected robots.txt/sitemap.xml URLs discovered, got {}",
+        first.sitemap_urls_found
+    );
+    assert!(
+        engine.index.docs.values().any(|d| d.etag.is_some()),
+        "expected ETag validators stored on indexed docs"
+    );
+
+    // Second crawl against unchanged demo site returns 304 Not Modified for the root + sitemap URLs
+    // and re-indexes zero unchanged pages!
+    let second = engine.crawl(std::slice::from_ref(&site.base_url), &cfg);
+    assert!(
+        second.not_modified_skipped >= 3,
+        "expected conditional-GET 304 skips on recrawl, got {}",
+        second.not_modified_skipped
+    );
+    assert_eq!(second.pages_indexed, 0, "no unchanged pages should be re-indexed");
+}
+
+#[test]
+fn wal_replays_clicks_and_compacts_cleanly() {
+    let state_path = std::env::temp_dir().join(format!("cairn_wal_int_{}.state", std::process::id()));
+    let _ = std::fs::remove_file(&state_path);
+    let _ = cairn_search::wal::clear_wal(&state_path);
+
+    let mut engine = crawl_demo_engine();
+    engine.state_path = Some(state_path.clone());
+    let resp = engine.search("online learning", 5, true);
+    let doc_id = resp.hits[0].doc_id;
+    engine.save().unwrap(); // base snapshot includes query snapshot, clears WAL
+
+    engine.record_click(resp.query_id, doc_id, 25.0).unwrap();
+    assert!(engine.wal_bytes() > 0, "expected WAL file written on click");
+
+    let reopened = CairnEngine::open(&state_path).expect("WAL replay open should succeed");
+    assert_eq!(reopened.learner.total_clicks, 1);
+
+    let reclaimed = reopened.compact().expect("compact should succeed");
+    assert!(reclaimed > 0);
+    assert_eq!(reopened.wal_bytes(), 0);
+
+    let _ = std::fs::remove_file(&state_path);
+    let _ = cairn_search::wal::clear_wal(&state_path);
+}
+
+#[test]
+fn api_suggest_instant_answers_and_security_headers() {
+    let engine = Arc::new(Mutex::new(crawl_demo_engine()));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind api listener");
+    let port = listener.local_addr().unwrap().port();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&shutdown);
+    let srv_engine = Arc::clone(&engine);
+
+    let handle = thread::spawn(move || {
+        let _ = server::serve_on_listener(listener, srv_engine, Some(flag));
+    });
+
+    let (code, headers, body) = send_raw_http_full(
+        port,
+        "GET /api/suggest?q=2%2B2*10 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(code, 200);
+    assert!(headers.contains("X-Content-Type-Options: nosniff"));
+    assert!(headers.contains("Content-Security-Policy: default-src 'none'"));
+    let parsed = Json::parse(&body).unwrap();
+    assert_eq!(
+        parsed.get("instant_answer").unwrap().get("result").unwrap().as_str(),
+        Some("22")
+    );
+
+    let (_, _, auto_body) = send_raw_http_full(
+        port,
+        "GET /api/suggest?q=cra&limit=5 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    let auto_parsed = Json::parse(&auto_body).unwrap();
+    let suggs = auto_parsed.get("suggestions").unwrap().as_array().unwrap();
+    assert!(!suggs.is_empty());
+
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
 fn send_raw_http(port: u16, request: &str) -> String {
     send_raw_http_full(port, request).2
 }

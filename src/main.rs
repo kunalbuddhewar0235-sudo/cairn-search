@@ -48,6 +48,32 @@ fn run(args: &[String]) -> Result<(), String> {
         "rate" => cmd_rate(state_path, rest),
         "stats" => cmd_stats(state_path),
         "reset-learning" => cmd_reset_learning(state_path),
+        "compact" => {
+            let eng = CairnEngine::open(&state_path)?;
+            let reclaimed = eng.compact()?;
+            println!("Compacted WAL ({reclaimed} bytes reclaimed) into {}", state_path.display());
+            Ok(())
+        }
+        "suggest" => {
+            let prefix = rest.join(" ");
+            let eng = CairnEngine::open(&state_path)?;
+            let resp = eng.autocomplete(&prefix, 8);
+            if let Some(ans) = resp.instant_answer {
+                println!("Instant [{}]: {} = {}", ans.kind, ans.expression, ans.result);
+            }
+            for s in resp.suggestions {
+                println!("  {s}");
+            }
+            Ok(())
+        }
+        "answer" => {
+            let expr = rest.join(" ");
+            match cairn_search::compute_instant_answer(&expr) {
+                Some(ans) => println!("[{}] {} = {}", ans.kind, ans.expression, ans.result),
+                None => println!("No instant answer for '{expr}'"),
+            }
+            Ok(())
+        }
         "serve" => cmd_serve(state_path, rest),
         "demo" => cmd_demo(state_path, rest),
         "repl" => cmd_repl(state_path),
@@ -582,6 +608,9 @@ fn print_search_response(resp: &cairn_search::SearchResponse, explain: bool) {
         resp.total_matches,
         if resp.adapted { "adaptive" } else { "baseline" }
     );
+    if let Some(ans) = &resp.instant_answer {
+        println!("  Instant Answer [{}]: {} = {}", ans.kind, ans.expression, ans.result);
+    }
     if !resp.expanded_terms.is_empty() {
         let formatted: Vec<String> = resp
             .expanded_terms
@@ -644,11 +673,13 @@ fn print_stats(engine: &CairnEngine) {
         engine.learner.total_ltr_updates
     );
     println!(
-        "Quality: MRR={:.3} | recent MRR={:.3} | avg click rank={:.2}",
+        "Quality: MRR={:.3} | recent MRR={:.3} | avg click rank={:.2} | WAL: {} bytes",
         engine.learner.mean_reciprocal_rank(),
         engine.learner.recent_mrr(),
-        engine.learner.avg_click_rank()
+        engine.learner.avg_click_rank(),
+        engine.wal_bytes()
     );
+    println!("TLS: {}", cairn_search::tls_backend_name());
     println!("\nLearned Ranking Weights (initial -> current [delta]):");
     for i in 0..FEATURE_NAMES.len() {
         let init = engine.learner.initial_weights[i];

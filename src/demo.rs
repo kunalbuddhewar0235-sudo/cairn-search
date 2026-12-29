@@ -76,12 +76,52 @@ fn serve_demo_conn(mut stream: TcpStream) {
         .and_then(|l| l.split_whitespace().nth(1))
         .unwrap_or("/");
     let path = target.split('?').next().unwrap_or("/");
+    let if_none_match = req.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case("if-none-match") {
+            Some(v.trim().to_string())
+        } else {
+            None
+        }
+    });
+
+    if path == "/sitemap.xml" {
+        let host_hdr = req
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("host").then(|| v.trim())
+            })
+            .unwrap_or("127.0.0.1");
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>http://{host_hdr}/rust/practical-tips.html</loc><priority>0.9</priority></url>
+  <url><loc>http://{host_hdr}/ranking/online-ltr.html</loc><priority>0.8</priority></url>
+</urlset>"#
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+            xml.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+
+    let etag = format!("\"demo-{}\"", cairn_etag(path));
+    if path != "/robots.txt" && path != "/old-ranking" && if_none_match.as_deref() == Some(etag.as_str()) {
+        let resp = format!("HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nConnection: close\r\n\r\n");
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
 
     let (status, ct, body) = match path {
         "/robots.txt" => (
             "200 OK",
             "text/plain; charset=utf-8",
-            "User-agent: *\nDisallow: /private/\nCrawl-delay: 0.0\n",
+            "User-agent: *\nDisallow: /private/\nCrawl-delay: 0.0\nSitemap: /sitemap.xml\n",
         ),
         "/old-ranking" => {
             let resp = "HTTP/1.1 301 Moved Permanently\r\nLocation: /ranking/bm25f.html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -245,9 +285,13 @@ fn serve_demo_conn(mut stream: TcpStream) {
     };
 
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+}
+
+fn cairn_etag(path: &str) -> u32 {
+    (crate::text::fnv1a_64(path.as_bytes()) & 0xffff_ffff) as u32
 }

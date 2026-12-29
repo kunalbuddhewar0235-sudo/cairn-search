@@ -16,6 +16,7 @@ use crate::crawler::CrawlConfig;
 use crate::engine::{round4, CairnEngine};
 use crate::http_client::decode_chunked;
 use crate::json::Json;
+use crate::safety::RateLimiter;
 use crate::storage::write_state_bytes;
 use crate::url::percent_decode;
 
@@ -78,7 +79,7 @@ pub fn serve_on_listener(
     serve_with_config(listener, engine, shutdown, cfg)
 }
 
-/// Serve with an explicit `ServerConfig` and bounded worker pool.
+/// Serve with an explicit `ServerConfig`, bounded worker pool, and per-IP rate limiter.
 pub fn serve_with_config(
     listener: TcpListener,
     engine: Arc<Mutex<CairnEngine>>,
@@ -95,8 +96,8 @@ pub fn serve_with_config(
         Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
     let stop_flag = shutdown.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let cfg = Arc::new(config);
-    // Serialize file writes without holding the search engine mutex.
     let save_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+    let rate_limiter = Arc::new(Mutex::new(RateLimiter::new(120.0, 40.0)));
 
     let mut workers = Vec::with_capacity(WORKER_THREADS);
     for _ in 0..WORKER_THREADS {
@@ -130,7 +131,16 @@ pub fn serve_with_config(
             break Ok(());
         }
         match listener.accept() {
-            Ok((mut stream, _)) => {
+            Ok((mut stream, peer)) => {
+                let allowed = rate_limiter
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .allow(peer.ip());
+                if !allowed {
+                    let body = r#"{"error":"rate limit exceeded"}"#;
+                    let _ = write_response(&mut stream, 429, "Too Many Requests", body, None, &cfg.cors_origin);
+                    continue;
+                }
                 let (lock, cvar) = &*queue;
                 let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
                 if q.len() >= MAX_QUEUED_CONNS {
@@ -210,6 +220,7 @@ fn flush_snapshot(snap: Option<(std::path::PathBuf, Vec<u8>)>, save_lock: &Arc<M
     if let Some((path, bytes)) = snap {
         let _guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
         write_state_bytes(&path, &bytes)?;
+        let _ = crate::wal::clear_wal(&path);
     }
     Ok(())
 }
@@ -231,24 +242,51 @@ fn route_request(
             let mut info = Json::object();
             info.insert("engine", Json::String("cairn-search".to_string()));
             info.insert("version", Json::String(env!("CARGO_PKG_VERSION").to_string()));
-            info.insert(
-                "language",
-                Json::String("100% safe pure Rust (std-only, zero crates)".to_string()),
-            );
+            info.insert("tls_backend", Json::String(crate::engine::tls_backend_name().to_string()));
             info.insert(
                 "endpoints",
                 Json::Array(vec![
                     Json::String("GET /api/search?q=<query>&limit=10&explain=true&adapt=true".to_string()),
+                    Json::String("GET /api/suggest?q=<prefix>&limit=6".to_string()),
                     Json::String("POST /api/feedback/click {\"query_id\":1,\"doc_id\":0,\"dwell_secs\":25}".to_string()),
                     Json::String("POST /api/feedback/rate {\"query_id\":1,\"doc_id\":0,\"rating\":1}".to_string()),
-                    Json::String("POST /api/crawl {\"seeds\":[\"http://...\"],\"max_pages\":25,\"max_depth\":2}".to_string()),
+                    Json::String("POST /api/crawl {\"seeds\":[\"https://...\"],\"max_pages\":25,\"max_depth\":2}".to_string()),
                     Json::String("GET /api/stats".to_string()),
                     Json::String("GET /api/doc/<id>".to_string()),
+                    Json::String("POST /api/compact".to_string()),
                     Json::String("POST /api/save".to_string()),
                     Json::String("POST /api/reset-learning".to_string()),
                 ]),
             );
             (200, "OK", None, info)
+        }
+
+        "/api/suggest" => {
+            if method != "GET" {
+                return method_not_allowed("GET, OPTIONS");
+            }
+            let q = req.query.get("q").map(|s| s.as_str()).unwrap_or("");
+            let limit = req
+                .query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(6)
+                .clamp(1, 20);
+            let eng = engine.lock().unwrap_or_else(|e| e.into_inner());
+            let resp = eng.autocomplete(q, limit);
+            let mut o = Json::object();
+            if let Some(ans) = resp.instant_answer {
+                let mut ao = Json::object();
+                ao.insert("kind", Json::String(ans.kind.to_string()));
+                ao.insert("expression", Json::String(ans.expression));
+                ao.insert("result", Json::String(ans.result));
+                o.insert("instant_answer", ao);
+            }
+            o.insert(
+                "suggestions",
+                Json::Array(resp.suggestions.into_iter().map(Json::String).collect()),
+            );
+            (200, "OK", None, o)
         }
 
         "/api/search" => {
@@ -314,23 +352,16 @@ fn route_request(
                 0.0
             };
 
-            let (outcome, snap) = {
+            let outcome = {
                 let mut eng = engine.lock().unwrap_or_else(|e| e.into_inner());
-                let res = if let Some(doc_id) = parsed.get("doc_id").and_then(Json::as_u64) {
+                if let Some(doc_id) = parsed.get("doc_id").and_then(Json::as_u64) {
                     eng.record_click(query_id, doc_id as u32, dwell_secs)
                 } else if let Some(rank) = parsed.get("rank").and_then(Json::as_u64) {
                     eng.record_click_by_rank(query_id, rank as usize, dwell_secs)
                 } else {
                     return error_json(400, "Bad Request", "provide either 'doc_id' or 1-based 'rank'");
-                };
-                let snap = if res.is_ok() {
-                    eng.serialize_snapshot()
-                } else {
-                    None
-                };
-                (res, snap)
+                }
             };
-            let _ = flush_snapshot(snap, save_lock);
 
             match outcome {
                 Ok(out) => {
@@ -367,17 +398,10 @@ fn route_request(
             };
             let query_id = parsed.get("query_id").and_then(Json::as_u64);
 
-            let (outcome, snap) = {
+            let outcome = {
                 let mut eng = engine.lock().unwrap_or_else(|e| e.into_inner());
-                let res = eng.record_rating(query_id, doc_id as u32, if rating >= 0 { 1 } else { -1 });
-                let snap = if res.is_ok() {
-                    eng.serialize_snapshot()
-                } else {
-                    None
-                };
-                (res, snap)
+                eng.record_rating(query_id, doc_id as u32, if rating >= 0 { 1 } else { -1 })
             };
-            let _ = flush_snapshot(snap, save_lock);
 
             match outcome {
                 Ok(out) => {
@@ -463,6 +487,8 @@ fn route_request(
             o.insert("pages_failed", Json::Number(report.pages_failed as f64));
             o.insert("robots_blocked", Json::Number(report.robots_blocked as f64));
             o.insert("duplicates_skipped", Json::Number(report.duplicates_skipped as f64));
+            o.insert("not_modified_skipped", Json::Number(report.not_modified_skipped as f64));
+            o.insert("sitemap_urls_found", Json::Number(report.sitemap_urls_found as f64));
             o.insert("elapsed_ms", Json::Number(report.elapsed_ms as f64));
             o.insert("total_documents", Json::Number(total_docs as f64));
             o.insert(
@@ -470,6 +496,25 @@ fn route_request(
                 Json::Array(report.errors.into_iter().map(Json::String).collect()),
             );
             (200, "OK", None, o)
+        }
+
+        "/api/compact" => {
+            if method != "POST" {
+                return method_not_allowed("POST, OPTIONS");
+            }
+            if !require_auth(req, cfg) {
+                return error_json(401, "Unauthorized", "missing or invalid Bearer token");
+            }
+            let eng = engine.lock().unwrap_or_else(|e| e.into_inner());
+            match eng.compact() {
+                Ok(reclaimed) => {
+                    let mut o = Json::object();
+                    o.insert("ok", Json::Bool(true));
+                    o.insert("wal_bytes_compacted", Json::Number(reclaimed as f64));
+                    (200, "OK", None, o)
+                }
+                Err(e) => error_json(500, "Internal Server Error", &e),
+            }
         }
 
         "/api/stats" => {
@@ -702,7 +747,7 @@ fn write_response(
         ));
     }
     let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\n{extra}Connection: close\r\n\r\n{body}",
         body.len()
     );
     stream

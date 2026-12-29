@@ -1,18 +1,20 @@
-//! Pure-Rust HTTP/1.1 client over `std::net::TcpStream`.
+//! Pure-Rust HTTP/1.1 client with optional built-in `rustls` TLS 1.3/1.2 transport
+//! (`--features rustls-tls`, zero OpenSSL subprocess required).
 //!
-//! Zero external crates are used. Plain `http://` uses `TcpStream` directly.
-//! Because Rust's standard library does not include TLS, `https://` requests
-//! optionally delegate *only* the encrypted byte pipe to the system `openssl s_client`
-//! binary (with strict certificate verification enabled via `-verify_return_error` and
-//! full deadline timeout enforcement), while all HTTP/1.1 framing, chunked decoding,
-//! headers, and redirects stay 100% pure Rust.
+//! When built without `rustls-tls` (default zero-dependency build), plain `http://`
+//! uses `std::net::TcpStream` directly and `https://` falls back to a deadline-enforced
+//! system `openssl s_client -verify_return_error` pipe.
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(not(feature = "rustls-tls"))]
 use std::process::{Command, Stdio};
+#[cfg(not(feature = "rustls-tls"))]
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(feature = "rustls-tls"))]
+use std::time::Instant;
 
 use crate::url::ParsedUrl;
 
@@ -26,15 +28,15 @@ pub struct HttpConfig {
     pub max_body_bytes: usize,
     pub max_redirects: usize,
     pub enable_openssl_tls: bool,
-    /// When true, refuse connections to loopback, private, link-local, or unspecified IPs
-    /// (prevents SSRF when exposing `/api/crawl` beyond localhost).
+    /// When true, refuse connections to loopback, private, link-local, or unspecified IPs.
     pub block_private_ips: bool,
 }
 
 impl Default for HttpConfig {
     fn default() -> Self {
         Self {
-            user_agent: "CairnBot/0.1 (+https://github.com/kunalbuddhewar0235-sudo/cairn-search)".to_string(),
+            user_agent: "CairnBot/0.2 (+https://github.com/kunalbuddhewar0235-sudo/cairn-search)"
+                .to_string(),
             timeout: Duration::from_secs(10),
             max_body_bytes: 2 * 1024 * 1024,
             max_redirects: 5,
@@ -44,12 +46,21 @@ impl Default for HttpConfig {
     }
 }
 
+/// Optional conditional-GET validators (`ETag` / `Last-Modified`).
+#[derive(Debug, Clone, Default)]
+pub struct ConditionalHeaders {
+    pub if_none_match: Option<String>,
+    pub if_modified_since: Option<String>,
+}
+
 /// Decoded HTTP response after following redirects.
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub final_url: ParsedUrl,
     pub status: u16,
     pub content_type: String,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -61,7 +72,7 @@ impl HttpResponse {
 
     pub fn is_text(&self) -> bool {
         let ct = self.content_type.to_ascii_lowercase();
-        self.is_html() || ct.contains("text/plain")
+        self.is_html() || ct.contains("text/plain") || ct.contains("xml")
     }
 
     pub fn text_lossy(&self) -> String {
@@ -80,7 +91,6 @@ pub fn is_private_or_local_ip(ip: IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_unspecified()
                 || v4.is_multicast()
-                // Carrier-grade NAT 100.64.0.0/10
                 || (octets[0] == 100 && (64..=127).contains(&octets[1]))
         }
         IpAddr::V6(v6) => {
@@ -88,25 +98,31 @@ pub fn is_private_or_local_ip(ip: IpAddr) -> bool {
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                // Unique local fc00::/7
                 || (seg0 & 0xfe00) == 0xfc00
-                // Link-local fe80::/10
                 || (seg0 & 0xffc0) == 0xfe80
-                // IPv4-mapped IPv6 addresses
-                || v6.to_ipv4_mapped().is_some_and(|v4| is_private_or_local_ip(IpAddr::V4(v4)))
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_private_or_local_ip(IpAddr::V4(v4)))
         }
     }
 }
 
 /// Perform an HTTP/HTTPS GET request, following standard redirects safely.
 pub fn fetch(url: &ParsedUrl, config: &HttpConfig) -> Result<HttpResponse, String> {
+    fetch_conditional(url, config, &ConditionalHeaders::default())
+}
+
+/// Perform an HTTP/HTTPS GET request with optional `If-None-Match` / `If-Modified-Since`.
+pub fn fetch_conditional(
+    url: &ParsedUrl,
+    config: &HttpConfig,
+    cond: &ConditionalHeaders,
+) -> Result<HttpResponse, String> {
     let mut current = url.clone();
     let mut visited_hops = HashSet::new();
     visited_hops.insert(current.canonical());
 
     for _hop in 0..=config.max_redirects {
-        // Resolve and validate socket address once per hop (prevents DNS-rebinding bypasses
-        // when `block_private_ips` is enabled).
         let host_unbracketed = current.host.trim_start_matches('[').trim_end_matches(']');
         let addrs: Vec<_> = (host_unbracketed, current.port)
             .to_socket_addrs()
@@ -123,18 +139,23 @@ pub fn fetch(url: &ParsedUrl, config: &HttpConfig) -> Result<HttpResponse, Strin
                 }
             })?;
 
+        let mut extra_headers = String::new();
+        if let Some(etag) = &cond.if_none_match {
+            extra_headers.push_str(&format!("If-None-Match: {}\r\n", etag.trim()));
+        }
+        if let Some(lm) = &cond.if_modified_since {
+            extra_headers.push_str(&format!("If-Modified-Since: {}\r\n", lm.trim()));
+        }
+
         let request = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: text/html,text/plain;q=0.9,*/*;q=0.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: text/html,text/plain,application/xml;q=0.9,*/*;q=0.1\r\nAccept-Encoding: identity\r\n{extra_headers}Connection: close\r\n\r\n",
             current.request_target(),
             current.host_header(),
             config.user_agent
         );
 
         let raw = if current.scheme == "https" {
-            if !config.enable_openssl_tls {
-                return Err("HTTPS requested but OpenSSL TLS bridge is disabled".to_string());
-            }
-            send_https_via_openssl(&current, addr.ip(), request.as_bytes(), config)?
+            send_https(&current, addr, request.as_bytes(), config)?
         } else {
             send_http_tcp(&current, addr, request.as_bytes(), config)?
         };
@@ -161,11 +182,15 @@ pub fn fetch(url: &ParsedUrl, config: &HttpConfig) -> Result<HttpResponse, Strin
         let content_type = find_header(&headers, "content-type")
             .unwrap_or("")
             .to_string();
+        let etag = find_header(&headers, "etag").map(str::to_string);
+        let last_modified = find_header(&headers, "last-modified").map(str::to_string);
 
         return Ok(HttpResponse {
             final_url: current,
             status,
             content_type,
+            etag,
+            last_modified,
             body,
         });
     }
@@ -175,7 +200,7 @@ pub fn fetch(url: &ParsedUrl, config: &HttpConfig) -> Result<HttpResponse, Strin
 
 fn send_http_tcp(
     url: &ParsedUrl,
-    addr: std::net::SocketAddr,
+    addr: SocketAddr,
     request: &[u8],
     config: &HttpConfig,
 ) -> Result<Vec<u8>, String> {
@@ -194,6 +219,66 @@ fn send_http_tcp(
     read_capped(&mut stream, config.max_body_bytes + MAX_HEADER_BYTES)
 }
 
+#[cfg(feature = "rustls-tls")]
+fn send_https(
+    url: &ParsedUrl,
+    addr: SocketAddr,
+    request: &[u8],
+    config: &HttpConfig,
+) -> Result<Vec<u8>, String> {
+    use std::sync::{Arc, OnceLock};
+    use rustls::pki_types::ServerName;
+    use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+
+    static TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    let tls_cfg = TLS_CONFIG.get_or_init(|| {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+                .with_safe_default_protocol_versions()
+                .expect("default TLS protocol versions should be valid")
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        )
+    });
+
+    let sni = url.host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let server_name = ServerName::try_from(sni.clone())
+        .map_err(|e| format!("invalid TLS server name '{sni}': {e}"))?;
+
+    let tcp = TcpStream::connect_timeout(&addr, config.timeout)
+        .map_err(|e| format!("TLS connect failed for {}: {e}", url.origin()))?;
+    let _ = tcp.set_read_timeout(Some(config.timeout));
+    let _ = tcp.set_write_timeout(Some(config.timeout));
+
+    let conn = ClientConnection::new(Arc::clone(tls_cfg), server_name)
+        .map_err(|e| format!("TLS init failed for {}: {e}", url.origin()))?;
+    let mut tls = StreamOwned::new(conn, tcp);
+
+    tls.write_all(request)
+        .map_err(|e| format!("TLS write failed for {}: {e}", url.origin()))?;
+    let _ = tls.flush();
+
+    read_capped(&mut tls, config.max_body_bytes + MAX_HEADER_BYTES)
+}
+
+#[cfg(not(feature = "rustls-tls"))]
+fn send_https(
+    url: &ParsedUrl,
+    addr: SocketAddr,
+    request: &[u8],
+    config: &HttpConfig,
+) -> Result<Vec<u8>, String> {
+    if !config.enable_openssl_tls {
+        return Err("HTTPS requested but TLS bridge is disabled (build with --features rustls-tls for built-in TLS)".to_string());
+    }
+    send_https_via_openssl(url, addr.ip(), request, config)
+}
+
+#[cfg(not(feature = "rustls-tls"))]
 fn send_https_via_openssl(
     url: &ParsedUrl,
     resolved_ip: IpAddr,
@@ -219,7 +304,7 @@ fn send_https_via_openssl(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("HTTPS requires system openssl binary (failed to spawn): {e}"))?;
+        .map_err(|e| format!("HTTPS requires system openssl binary (or --features rustls-tls): {e}"))?;
 
     let req_bytes = request.to_vec();
     let max_total = config.max_body_bytes + MAX_HEADER_BYTES;
@@ -230,12 +315,10 @@ fn send_https_via_openssl(
             let _ = stdin.flush();
         })
     });
-
     let stdout_handle = child
         .stdout
         .take()
         .map(|mut stdout| thread::spawn(move || read_capped(&mut stdout, max_total)));
-
     let stderr_handle = child.stderr.take().map(|mut stderr| {
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -244,7 +327,6 @@ fn send_https_via_openssl(
         })
     });
 
-    // Enforce hard deadline timeout via non-blocking try_wait polling.
     let deadline = Instant::now() + config.timeout;
     let mut timed_out = false;
     let status = loop {
@@ -320,10 +402,11 @@ fn read_capped<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>, Str
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
                 if out.is_empty() {
-                    return Err(format!("read timed out: {e}"));
+                    return Err(format!("read interrupted/timed out: {e}"));
                 }
                 break;
             }

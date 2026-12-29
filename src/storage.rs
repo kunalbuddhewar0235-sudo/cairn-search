@@ -13,7 +13,7 @@ use crate::learning::{
 use crate::text::fnv1a_64;
 
 const MAGIC: &[u8; 6] = b"CAIRN1";
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 
 const MAX_DOCS: usize = 5_000_000;
 const MAX_LIST_LEN: usize = 2_000_000;
@@ -54,6 +54,8 @@ pub fn serialize_state(index: &SearchIndex, learner: &LearningEngine) -> Vec<u8>
         write_u32(&mut buf, d.depth as u32);
         write_f64(&mut buf, d.pagerank);
         write_u32(&mut buf, d.url_depth as u32);
+        write_opt_str(&mut buf, d.etag.as_deref());
+        write_opt_str(&mut buf, d.last_modified.as_deref());
     }
 
     // 2. Learning state
@@ -212,7 +214,7 @@ pub fn load_state(path: &Path) -> Result<(SearchIndex, LearningEngine), String> 
         return Err("invalid Cairn state magic header".to_string());
     }
     let version = cur.read_u32()?;
-    if version != 2 && version != FORMAT_VERSION {
+    if !matches!(version, 2..=FORMAT_VERSION) {
         return Err(format!("unsupported Cairn state version: {version}"));
     }
 
@@ -242,6 +244,11 @@ pub fn load_state(path: &Path) -> Result<(SearchIndex, LearningEngine), String> 
         let depth = cur.read_u32()? as usize;
         let pagerank = cur.read_finite_f64("pagerank")?;
         let url_depth = cur.read_u32()? as usize;
+        let (etag, last_modified) = if version >= 4 {
+            (cur.read_opt_str()?, cur.read_opt_str()?)
+        } else {
+            (None, None)
+        };
 
         index.insert_raw_document(Document {
             id,
@@ -258,6 +265,8 @@ pub fn load_state(path: &Path) -> Result<(SearchIndex, LearningEngine), String> 
             depth,
             pagerank,
             url_depth,
+            etag,
+            last_modified,
             title_len: 0,
             headings_len: 0,
             anchor_len: 0,
@@ -454,6 +463,16 @@ fn write_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
 }
 
+fn write_opt_str(buf: &mut Vec<u8>, opt: Option<&str>) {
+    match opt {
+        Some(s) => {
+            buf.push(1);
+            write_str(buf, s);
+        }
+        None => buf.push(0),
+    }
+}
+
 struct Cursor<'a> {
     data: &'a [u8],
     pos: usize,
@@ -511,5 +530,14 @@ impl<'a> Cursor<'a> {
         std::str::from_utf8(bytes)
             .map(|s| s.to_string())
             .map_err(|_| "invalid UTF-8 string in Cairn state file".to_string())
+    }
+
+    fn read_opt_str(&mut self) -> Result<Option<String>, String> {
+        let flag = self.read_bytes(1)?[0];
+        if flag == 1 {
+            Ok(Some(self.read_str()?))
+        } else {
+            Ok(None)
+        }
     }
 }

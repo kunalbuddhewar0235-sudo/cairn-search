@@ -1,5 +1,6 @@
 //! Concurrent polite web crawler with adaptive priority frontier,
-//! robots.txt compliance, per-host throttling, and 7-band LSH SimHash deduplication.
+//! robots.txt compliance, XML sitemap discovery, conditional GET (`ETag` /
+//! `If-Modified-Since`), per-host throttling, and 7-band LSH SimHash deduplication.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -8,13 +9,17 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::html::{extract_html, ExtractedLink};
-use crate::http_client::{fetch, HttpConfig};
+use crate::http_client::{fetch, fetch_conditional, ConditionalHeaders, HttpConfig};
 use crate::robots::RobotsPolicy;
+use crate::sitemap::fetch_sitemap_urls;
 use crate::text::{hamming_distance, simhash64};
 use crate::url::ParsedUrl;
 
 const SIMHASH_DUP_THRESHOLD: u32 = 6;
-const LSH_BANDS: usize = 7; // 7 * 9 = 63 bits => exact recall for Hamming distance <= 6.
+const LSH_BANDS: usize = 7;
+
+/// Optional cached HTTP validators per canonical URL (`(etag, last_modified)`).
+pub type UrlValidators = HashMap<String, (Option<String>, Option<String>)>;
 
 /// Crawl job parameters.
 #[derive(Debug, Clone)]
@@ -25,6 +30,7 @@ pub struct CrawlConfig {
     pub politeness_delay: Duration,
     pub same_domain: bool,
     pub respect_robots: bool,
+    pub discover_sitemaps: bool,
     pub http: HttpConfig,
 }
 
@@ -37,6 +43,7 @@ impl Default for CrawlConfig {
             politeness_delay: Duration::from_millis(120),
             same_domain: true,
             respect_robots: true,
+            discover_sitemaps: true,
             http: HttpConfig::default(),
         }
     }
@@ -55,6 +62,8 @@ pub struct CrawledPage {
     pub fetched_at: u64,
     pub status: u16,
     pub depth: usize,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
 }
 
 /// Summary report returned after a crawl completes.
@@ -65,11 +74,12 @@ pub struct CrawlReport {
     pub pages_failed: usize,
     pub robots_blocked: usize,
     pub duplicates_skipped: usize,
+    pub not_modified_skipped: usize,
+    pub sitemap_urls_found: usize,
     pub elapsed_ms: u64,
     pub errors: Vec<String>,
 }
 
-/// Exact banded LSH index guaranteeing recall for 64-bit SimHash Hamming distance <= 6.
 #[derive(Debug, Clone)]
 struct SimHashLsh {
     hashes: Vec<u64>,
@@ -99,7 +109,8 @@ impl SimHashLsh {
             let key = Self::band_key(hash, band);
             if let Some(indices) = self.bands[band].get(&key) {
                 for &idx in indices {
-                    if checked.insert(idx) && hamming_distance(self.hashes[idx], hash) <= threshold {
+                    if checked.insert(idx) && hamming_distance(self.hashes[idx], hash) <= threshold
+                    {
                         return true;
                     }
                 }
@@ -172,22 +183,32 @@ struct SharedState {
     fetched_count: usize,
     simhashes: SimHashLsh,
     robots_cache: HashMap<String, RobotsPolicy>,
+    sitemaps_checked: HashSet<String>,
     last_host_hit: HashMap<String, Instant>,
     pages: Vec<CrawledPage>,
     pages_failed: usize,
     robots_blocked: usize,
     duplicates_skipped: usize,
+    not_modified_skipped: usize,
+    sitemap_urls_found: usize,
     errors: Vec<String>,
 }
 
 /// Run a polite concurrent crawl starting from `seeds`.
-///
-/// `url_priorities` supplies adaptive boost scores learned from past user searches
-/// (for example, frequently clicked or bookmarked URLs earn higher recrawl priority).
 pub fn crawl(
     seeds: &[String],
     config: &CrawlConfig,
     url_priorities: &HashMap<String, f64>,
+) -> CrawlReport {
+    crawl_with_validators(seeds, config, url_priorities, &UrlValidators::new())
+}
+
+/// Run a polite concurrent crawl reusing existing `ETag`/`Last-Modified` validators for 304 skips.
+pub fn crawl_with_validators(
+    seeds: &[String],
+    config: &CrawlConfig,
+    url_priorities: &HashMap<String, f64>,
+    validators: &UrlValidators,
 ) -> CrawlReport {
     let start = Instant::now();
     if config.max_pages == 0 || seeds.is_empty() {
@@ -197,6 +218,8 @@ pub fn crawl(
             pages_failed: 0,
             robots_blocked: 0,
             duplicates_skipped: 0,
+            not_modified_skipped: 0,
+            sitemap_urls_found: 0,
             elapsed_ms: 0,
             errors: Vec::new(),
         };
@@ -211,11 +234,14 @@ pub fn crawl(
         fetched_count: 0,
         simhashes: SimHashLsh::default(),
         robots_cache: HashMap::new(),
+        sitemaps_checked: HashSet::new(),
         last_host_hit: HashMap::new(),
         pages: Vec::new(),
         pages_failed: 0,
         robots_blocked: 0,
         duplicates_skipped: 0,
+        not_modified_skipped: 0,
+        sitemap_urls_found: 0,
         errors: Vec::new(),
     };
 
@@ -243,6 +269,7 @@ pub fn crawl(
     let allowed_hosts = Arc::new(allowed_hosts);
     let cfg = Arc::new(config.clone());
     let priorities = Arc::new(url_priorities.clone());
+    let vals = Arc::new(validators.clone());
 
     let mut handles = Vec::with_capacity(worker_count);
     for _ in 0..worker_count {
@@ -250,6 +277,7 @@ pub fn crawl(
         let allowed_hosts = Arc::clone(&allowed_hosts);
         let cfg = Arc::clone(&cfg);
         let priorities = Arc::clone(&priorities);
+        let vals = Arc::clone(&vals);
 
         handles.push(thread::spawn(move || loop {
             let entry = {
@@ -280,7 +308,7 @@ pub fn crawl(
                 }
             };
 
-            let result = process_url(&entry, &pair, &cfg);
+            let result = process_url(&entry, &pair, &cfg, &allowed_hosts, &priorities, &vals);
 
             let (lock, cvar) = &*pair;
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -336,6 +364,9 @@ pub fn crawl(
                         }
                     }
                 }
+                UrlOutcome::NotModified => {
+                    state.not_modified_skipped += 1;
+                }
                 UrlOutcome::RobotsBlocked => {
                     state.robots_blocked += 1;
                 }
@@ -363,6 +394,8 @@ pub fn crawl(
         pages_failed: state.pages_failed,
         robots_blocked: state.robots_blocked,
         duplicates_skipped: state.duplicates_skipped,
+        not_modified_skipped: state.not_modified_skipped,
+        sitemap_urls_found: state.sitemap_urls_found,
         elapsed_ms: start.elapsed().as_millis() as u64,
         errors: state.errors.clone(),
     }
@@ -370,6 +403,7 @@ pub fn crawl(
 
 enum UrlOutcome {
     Indexed(CrawledPage),
+    NotModified,
     RobotsBlocked,
     SkippedNonHtml,
     Failed(String),
@@ -379,11 +413,14 @@ fn process_url(
     entry: &FrontierEntry,
     pair: &Arc<(Mutex<SharedState>, Condvar)>,
     cfg: &CrawlConfig,
+    allowed_hosts: &HashSet<String>,
+    priorities: &HashMap<String, f64>,
+    validators: &UrlValidators,
 ) -> UrlOutcome {
     let origin = entry.url.origin();
     let host_key = entry.url.host_key();
 
-    let robots_delay = if cfg.respect_robots {
+    let (robots_delay, robots_sitemaps) = if cfg.respect_robots {
         let cached = {
             let (lock, _) = &**pair;
             let state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -401,17 +438,68 @@ fn process_url(
                 };
                 let (lock, _) = &**pair;
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                state.robots_cache.insert(origin, fetched.clone());
+                state.robots_cache.insert(origin.clone(), fetched.clone());
                 fetched
             }
         };
         if !policy.is_allowed(&entry.url.request_target()) {
             return UrlOutcome::RobotsBlocked;
         }
-        policy.crawl_delay
+        (policy.crawl_delay, policy.sitemaps)
     } else {
-        None
+        (None, Vec::new())
     };
+
+    // Discover XML sitemap URLs once per origin and seed them into the frontier.
+    if cfg.discover_sitemaps {
+        let should_check = {
+            let (lock, _) = &**pair;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.sitemaps_checked.insert(origin.clone())
+        };
+        if should_check {
+            let mut sitemap_targets = robots_sitemaps;
+            let default_sm = format!("{origin}/sitemap.xml");
+            if !sitemap_targets.contains(&default_sm) {
+                sitemap_targets.push(default_sm);
+            }
+            let max_from_sm = (cfg.max_pages * 2).min(200);
+            let mut discovered = Vec::new();
+            for sm in sitemap_targets.into_iter().take(2) {
+                discovered.extend(fetch_sitemap_urls(&sm, &cfg.http, max_from_sm));
+                if discovered.len() >= max_from_sm {
+                    break;
+                }
+            }
+            if !discovered.is_empty() {
+                let (lock, _) = &**pair;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                for item in discovered {
+                    let Ok(target) = ParsedUrl::parse(&item.url) else {
+                        continue;
+                    };
+                    if cfg.same_domain
+                        && !allowed_hosts.contains(target.host.trim_end_matches('.'))
+                    {
+                        continue;
+                    }
+                    if looks_like_binary(&target.path) {
+                        continue;
+                    }
+                    let canon = target.canonical();
+                    if state.seen.insert(canon.clone()) {
+                        let learn_boost = priorities.get(&canon).copied().unwrap_or(0.0);
+                        state.frontier.push(FrontierEntry::new(
+                            target,
+                            1,
+                            5.0 + item.priority * 3.0 + learn_boost,
+                        ));
+                        state.sitemap_urls_found += 1;
+                    }
+                }
+            }
+        }
+    }
 
     let effective_delay = robots_delay
         .map(|d| d.max(cfg.politeness_delay))
@@ -437,11 +525,22 @@ fn process_url(
         thread::sleep(wait_dur);
     }
 
-    let resp = match fetch(&entry.url, &cfg.http) {
+    let cond = validators
+        .get(&entry.url.canonical())
+        .map(|(etag, lm)| ConditionalHeaders {
+            if_none_match: etag.clone(),
+            if_modified_since: lm.clone(),
+        })
+        .unwrap_or_default();
+
+    let resp = match fetch_conditional(&entry.url, &cfg.http, &cond) {
         Ok(r) => r,
         Err(e) => return UrlOutcome::Failed(format!("{}: {e}", entry.url)),
     };
 
+    if resp.status == 304 {
+        return UrlOutcome::NotModified;
+    }
     if !(200..300).contains(&resp.status) {
         return UrlOutcome::Failed(format!("{}: HTTP {}", entry.url, resp.status));
     }
@@ -499,6 +598,8 @@ fn process_url(
         fetched_at,
         status: resp.status,
         depth: entry.depth,
+        etag: resp.etag,
+        last_modified: resp.last_modified,
     })
 }
 
@@ -524,12 +625,9 @@ mod tests {
         let mut lsh = SimHashLsh::default();
         let base: u64 = 0x1234_5678_9abc_def0;
         lsh.insert(base);
-        // Flip 6 spread-out bits across different 9-bit bands.
         let near = base ^ (1 << 0) ^ (1 << 9) ^ (1 << 18) ^ (1 << 27) ^ (1 << 36) ^ (1 << 45);
         assert_eq!(hamming_distance(base, near), 6);
         assert!(lsh.contains_near_dup(near, SIMHASH_DUP_THRESHOLD));
-
-        let far = !base;
-        assert!(!lsh.contains_near_dup(far, SIMHASH_DUP_THRESHOLD));
+        assert!(!lsh.contains_near_dup(!base, SIMHASH_DUP_THRESHOLD));
     }
 }

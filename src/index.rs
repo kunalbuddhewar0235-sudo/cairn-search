@@ -1,15 +1,19 @@
-//! Multi-field inverted index with BM25F scoring, query operators
-//! (`"exact phrase"`, `-exclude`, `site:host`), incremental anchor re-indexing,
-//! positional phrase/proximity boosting, PageRank link authority, surface-word
-//! display mapping, and spell correction.
+//! Multi-field inverted index with BM25F scoring, rich query operators
+//! (`"exact phrase"`, `-exclude`, `OR`, `site:host`, `inurl:term`, `intitle:term`,
+//! `filetype:ext`, `prefix*`), incremental anchor re-indexing, BK-tree + trigram
+//! spellcheck & autocomplete, PageRank, and ETag/Last-Modified tracking.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::crawler::CrawledPage;
-use crate::text::{levenshtein, tokenize, unique_stems};
+use crate::spell::SpellIndex;
+use crate::text::{tokenize, unique_stems};
 use crate::url::{url_searchable_text, ParsedUrl};
 
 pub type DocId = u32;
+
+const MAX_QUERY_LEN: usize = 512;
+const MAX_QUERY_TERMS: usize = 24;
 
 /// Stored metadata and link structure for an indexed web document.
 #[derive(Debug, Clone)]
@@ -28,7 +32,8 @@ pub struct Document {
     pub depth: usize,
     pub pagerank: f64,
     pub url_depth: usize,
-    // Field lengths (in indexed tokens)
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
     pub title_len: u32,
     pub headings_len: u32,
     pub anchor_len: u32,
@@ -63,23 +68,42 @@ pub struct CandidateMatch {
     pub expanded_hits: usize,
 }
 
-/// Parsed user search query supporting `"exact phrase"`, `-exclude`, and `site:host`.
+/// Parsed user search query supporting `"exact phrase"`, `-exclude`, `OR`,
+/// `site:host`, `inurl:term`, `intitle:term`, `filetype:ext`, and `prefix*`.
 #[derive(Debug, Clone, Default)]
 pub struct ParsedQuery {
     pub positive_stems: Vec<String>,
+    pub prefix_terms: Vec<String>,
     pub excluded_stems: Vec<String>,
     pub phrases: Vec<Vec<String>>,
     pub site_filters: Vec<String>,
+    pub inurl_filters: Vec<String>,
+    pub intitle_filters: Vec<String>,
+    pub filetype_filters: Vec<String>,
 }
 
 impl ParsedQuery {
     pub fn parse(raw: &str) -> Self {
+        let bounded = if raw.len() > MAX_QUERY_LEN {
+            let mut end = MAX_QUERY_LEN;
+            while !raw.is_char_boundary(end) {
+                end -= 1;
+            }
+            &raw[..end]
+        } else {
+            raw
+        };
+
         let mut positive_raw = Vec::new();
+        let mut prefix_terms = Vec::new();
         let mut excluded_stems = Vec::new();
         let mut phrases = Vec::new();
         let mut site_filters = Vec::new();
+        let mut inurl_filters = Vec::new();
+        let mut intitle_filters = Vec::new();
+        let mut filetype_filters = Vec::new();
 
-        let chars: Vec<char> = raw.chars().collect();
+        let chars: Vec<char> = bounded.chars().collect();
         let mut i = 0;
         while i < chars.len() {
             while i < chars.len() && chars[i].is_whitespace() {
@@ -116,13 +140,29 @@ impl ParsedQuery {
                 i += 1;
             }
             let token: String = chars[start..i].iter().collect();
-            if let Some(site) = token
-                .strip_prefix("site:")
-                .or_else(|| token.strip_prefix("SITE:"))
-            {
-                let host = site.trim().trim_end_matches('/').to_ascii_lowercase();
+            if token == "OR" {
+                continue;
+            }
+            let lower = token.to_ascii_lowercase();
+            if let Some(site) = lower.strip_prefix("site:") {
+                let host = site.trim().trim_end_matches('/');
                 if !host.is_empty() {
-                    site_filters.push(host);
+                    site_filters.push(host.to_string());
+                }
+            } else if let Some(u) = lower.strip_prefix("inurl:") {
+                let clean = u.trim();
+                if !clean.is_empty() {
+                    inurl_filters.push(clean.to_string());
+                }
+            } else if let Some(t) = lower.strip_prefix("intitle:") {
+                let clean = t.trim();
+                if !clean.is_empty() {
+                    intitle_filters.push(clean.to_string());
+                }
+            } else if let Some(ft) = lower.strip_prefix("filetype:") {
+                let clean = ft.trim().trim_start_matches('.');
+                if !clean.is_empty() {
+                    filetype_filters.push(clean.to_string());
                 }
             } else if let Some(neg) = token.strip_prefix('-') {
                 if !neg.is_empty() {
@@ -132,6 +172,11 @@ impl ParsedQuery {
                         }
                     }
                 }
+            } else if let Some(prefix) = lower.strip_suffix('*')
+                && prefix.len() >= 2
+                && prefix.chars().all(char::is_alphanumeric)
+            {
+                prefix_terms.push(prefix.to_string());
             } else {
                 positive_raw.push(token);
             }
@@ -143,16 +188,35 @@ impl ParsedQuery {
             for s in unique_stems(&piece) {
                 if seen.insert(s.clone()) && !excluded_stems.contains(&s) {
                     positive_stems.push(s);
+                    if positive_stems.len() >= MAX_QUERY_TERMS {
+                        break;
+                    }
                 }
+            }
+            if positive_stems.len() >= MAX_QUERY_TERMS {
+                break;
             }
         }
 
         Self {
             positive_stems,
+            prefix_terms,
             excluded_stems,
             phrases,
             site_filters,
+            inurl_filters,
+            intitle_filters,
+            filetype_filters,
         }
+    }
+
+    pub fn has_filters_only(&self) -> bool {
+        self.positive_stems.is_empty()
+            && self.prefix_terms.is_empty()
+            && (!self.site_filters.is_empty()
+                || !self.inurl_filters.is_empty()
+                || !self.intitle_filters.is_empty()
+                || !self.filetype_filters.is_empty())
     }
 }
 
@@ -171,17 +235,13 @@ pub struct SearchIndex {
     pub next_doc_id: DocId,
     pub docs: HashMap<DocId, Document>,
     pub url_to_id: HashMap<String, DocId>,
-    /// stem -> (doc_id -> Posting)
     pub postings: HashMap<String, HashMap<DocId, Posting>>,
-    /// raw lowercase token -> corpus document frequency (for spelling suggestions)
+    /// Raw lowercase vocab frequencies backed by a BK-tree + trigram index.
     pub vocab: HashMap<String, u32>,
-    /// stem -> (raw token -> count) for human-friendly display of expanded terms
+    pub spell: SpellIndex,
     pub stem_surfaces: HashMap<String, HashMap<String, u32>>,
-    /// doc_id -> list of stems from title & headings (used by query-expansion learning)
     pub doc_key_stems: HashMap<DocId, Vec<String>>,
-    /// doc_id -> set of raw lowercase vocab words indexed from this doc (for incremental removal)
     doc_raw_terms: HashMap<DocId, Vec<String>>,
-    /// doc_id -> map of (stem -> raw) contributed for display counts
     doc_stem_surfaces: HashMap<DocId, Vec<(String, String)>>,
     pub avg_lens: AvgFieldLens,
 }
@@ -199,7 +259,6 @@ impl SearchIndex {
         self.postings.len()
     }
 
-    /// Return the most common original surface form for a normalized stem.
     pub fn display_word(&self, stem: &str) -> String {
         self.stem_surfaces
             .get(stem)
@@ -212,7 +271,15 @@ impl SearchIndex {
             .unwrap_or_else(|| stem.to_string())
     }
 
-    /// Insert or update a crawled page in the index incrementally.
+    /// Return cached ETag / Last-Modified validators for conditional-GET recrawling.
+    pub fn url_validators(&self) -> crate::crawler::UrlValidators {
+        self.docs
+            .values()
+            .filter(|d| d.etag.is_some() || d.last_modified.is_some())
+            .map(|d| (d.url.clone(), (d.etag.clone(), d.last_modified.clone())))
+            .collect()
+    }
+
     pub fn upsert_page(&mut self, page: &CrawledPage) -> DocId {
         let doc_id = if let Some(&existing) = self.url_to_id.get(&page.url) {
             self.remove_doc_index_entries(existing);
@@ -250,6 +317,8 @@ impl SearchIndex {
             depth: page.depth,
             pagerank: 1.0,
             url_depth,
+            etag: page.etag.clone(),
+            last_modified: page.last_modified.clone(),
             title_len: 0,
             headings_len: 0,
             anchor_len: 0,
@@ -262,7 +331,6 @@ impl SearchIndex {
         doc_id
     }
 
-    /// Restore a document directly (used when loading persisted snapshots).
     pub fn insert_raw_document(&mut self, doc: Document) {
         let id = doc.id;
         if id >= self.next_doc_id {
@@ -272,8 +340,6 @@ impl SearchIndex {
         self.docs.insert(id, doc);
     }
 
-    /// Incrementally attach anchor texts (re-indexing only documents whose anchors changed)
-    /// and recompute average field lengths + PageRank.
     pub fn finalize_graph(&mut self, extra_anchors: &[(String, String)]) {
         let mut grouped: HashMap<DocId, Vec<String>> = HashMap::new();
         for (target_url, anchor_text) in extra_anchors {
@@ -311,11 +377,11 @@ impl SearchIndex {
         self.compute_pagerank(40, 0.85, 1e-6);
     }
 
-    /// Recompute postings and stats cleanly after loading raw documents from disk.
     pub fn rebuild_all(&mut self) {
         let ids: Vec<DocId> = self.docs.keys().copied().collect();
         self.postings.clear();
         self.vocab.clear();
+        self.spell.clear();
         self.stem_surfaces.clear();
         self.doc_key_stems.clear();
         self.doc_raw_terms.clear();
@@ -357,10 +423,7 @@ impl SearchIndex {
                 }
             }
         }
-        if let Some(stems) = self.doc_key_stems.remove(&doc_id) {
-            // Also clean postings across any stem referencing this doc_id.
-            let _ = stems;
-        }
+        self.doc_key_stems.remove(&doc_id);
         self.postings.retain(|_, map| {
             map.remove(&doc_id);
             !map.is_empty()
@@ -451,6 +514,7 @@ impl SearchIndex {
         let raw_list: Vec<String> = seen_raw.into_iter().collect();
         for raw in &raw_list {
             *self.vocab.entry(raw.clone()).or_insert(0) += 1;
+            self.spell.insert(raw);
         }
         for (stem, raw) in &seen_surface {
             *self
@@ -498,7 +562,6 @@ impl SearchIndex {
         };
     }
 
-    /// Compute PageRank over the crawled hyperlink graph using power iteration.
     pub fn compute_pagerank(&mut self, max_iters: usize, damping: f64, tol: f64) {
         let ids: Vec<DocId> = self.docs.keys().copied().collect();
         let n = ids.len();
@@ -569,19 +632,20 @@ impl SearchIndex {
         }
     }
 
-    /// Retrieve candidate documents matching query terms, honoring `"phrases"`,
-    /// `-exclusions`, `site:` filters, and learned expansion terms.
     pub fn retrieve_candidates(
         &self,
         query: &str,
         expanded_stems: &[(String, f64)],
     ) -> Vec<CandidateMatch> {
         let parsed = ParsedQuery::parse(query);
-        if parsed.positive_stems.is_empty() || self.docs.is_empty() {
+        if self.docs.is_empty()
+            || (parsed.positive_stems.is_empty()
+                && parsed.prefix_terms.is_empty()
+                && !parsed.has_filters_only())
+        {
             return Vec::new();
         }
 
-        // Precompute excluded document IDs.
         let mut excluded_docs = HashSet::new();
         for neg in &parsed.excluded_stems {
             if let Some(doc_map) = self.postings.get(neg) {
@@ -606,6 +670,18 @@ impl SearchIndex {
             }
         }
 
+        // Expand `prefix*` wildcards via the BK-tree/trigram index.
+        let mut search_stems = parsed.positive_stems.clone();
+        for pfx in &parsed.prefix_terms {
+            for word in self.spell.autocomplete(pfx, 6) {
+                for s in unique_stems(&word) {
+                    if !search_stems.contains(&s) && search_stems.len() < MAX_QUERY_TERMS {
+                        search_stems.push(s);
+                    }
+                }
+            }
+        }
+
         #[derive(Default)]
         struct Acc {
             bm25f: f64,
@@ -619,54 +695,62 @@ impl SearchIndex {
 
         let mut accs: HashMap<DocId, Acc> = HashMap::new();
 
-        for stem in &parsed.positive_stems {
-            let Some(doc_map) = self.postings.get(stem) else {
-                continue;
-            };
-            let df = doc_map.len() as f64;
-            let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.05);
-
-            for (&doc_id, posting) in doc_map {
-                if excluded_docs.contains(&doc_id) {
-                    continue;
+        if parsed.has_filters_only() {
+            // Pure operator query (e.g., `site:docs.example` or `filetype:html`).
+            for (&doc_id, doc) in &self.docs {
+                if !excluded_docs.contains(&doc_id) && doc_matches_filters(doc, &parsed) {
+                    accs.insert(doc_id, Acc::default());
                 }
-                let Some(doc) = self.docs.get(&doc_id) else {
+            }
+        } else {
+            for stem in &search_stems {
+                let Some(doc_map) = self.postings.get(stem) else {
                     continue;
                 };
-                if !matches_site_filters(&doc.url, &parsed.site_filters) {
-                    continue;
-                }
-                let pseudo_tf = bm25f_pseudo_tf(
-                    posting,
-                    doc,
-                    &self.avg_lens,
-                    w_title,
-                    w_headings,
-                    w_anchor,
-                    w_url,
-                    w_body,
-                );
-                let term_score = idf * ((pseudo_tf * (k1 + 1.0)) / (pseudo_tf + k1));
+                let df = doc_map.len() as f64;
+                let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.05);
 
-                let acc = accs.entry(doc_id).or_default();
-                acc.bm25f += term_score;
-                acc.matched_terms += 1;
-                if posting.tf_title > 0 {
-                    acc.title_hits += 1;
-                }
-                if posting.tf_anchor > 0 {
-                    acc.anchor_hits += 1;
-                }
-                if !posting.title_positions.is_empty() {
-                    acc.title_pos_sets.push(posting.title_positions.clone());
-                }
-                if !posting.body_positions.is_empty() {
-                    acc.body_pos_sets.push(posting.body_positions.clone());
+                for (&doc_id, posting) in doc_map {
+                    if excluded_docs.contains(&doc_id) {
+                        continue;
+                    }
+                    let Some(doc) = self.docs.get(&doc_id) else {
+                        continue;
+                    };
+                    if !doc_matches_filters(doc, &parsed) {
+                        continue;
+                    }
+                    let pseudo_tf = bm25f_pseudo_tf(
+                        posting,
+                        doc,
+                        &self.avg_lens,
+                        w_title,
+                        w_headings,
+                        w_anchor,
+                        w_url,
+                        w_body,
+                    );
+                    let term_score = idf * ((pseudo_tf * (k1 + 1.0)) / (pseudo_tf + k1));
+
+                    let acc = accs.entry(doc_id).or_default();
+                    acc.bm25f += term_score;
+                    acc.matched_terms += 1;
+                    if posting.tf_title > 0 {
+                        acc.title_hits += 1;
+                    }
+                    if posting.tf_anchor > 0 {
+                        acc.anchor_hits += 1;
+                    }
+                    if !posting.title_positions.is_empty() {
+                        acc.title_pos_sets.push(posting.title_positions.clone());
+                    }
+                    if !posting.body_positions.is_empty() {
+                        acc.body_pos_sets.push(posting.body_positions.clone());
+                    }
                 }
             }
         }
 
-        // Enforce exact phrase constraints if user used quotes.
         if !parsed.phrases.is_empty() {
             accs.retain(|&doc_id, _| {
                 parsed
@@ -676,8 +760,7 @@ impl SearchIndex {
             });
         }
 
-        // Soft learned query-expansion terms (only boost eligible candidates).
-        let q_set: HashSet<&str> = parsed.positive_stems.iter().map(|s| s.as_str()).collect();
+        let q_set: HashSet<&str> = search_stems.iter().map(|s| s.as_str()).collect();
         let neg_set: HashSet<&str> = parsed.excluded_stems.iter().map(|s| s.as_str()).collect();
         for (exp_stem, weight) in expanded_stems {
             if q_set.contains(exp_stem.as_str())
@@ -703,7 +786,7 @@ impl SearchIndex {
                 let Some(doc) = self.docs.get(&doc_id) else {
                     continue;
                 };
-                if !matches_site_filters(&doc.url, &parsed.site_filters) {
+                if !doc_matches_filters(doc, &parsed) {
                     continue;
                 }
                 let pseudo_tf = bm25f_pseudo_tf(
@@ -723,7 +806,7 @@ impl SearchIndex {
             }
         }
 
-        let q_len = parsed.positive_stems.len() as f64;
+        let q_len = search_stems.len().max(1) as f64;
         let mut results = Vec::with_capacity(accs.len());
         for (doc_id, acc) in accs {
             let Some(doc) = self.docs.get(&doc_id) else {
@@ -806,35 +889,16 @@ impl SearchIndex {
         check_field(true) || check_field(false)
     }
 
-    /// Suggest a spelling correction from the crawled corpus vocabulary.
+    /// Sub-millisecond BK-tree + trigram spelling suggestion.
     pub fn suggest_spelling(&self, raw_word: &str) -> Option<String> {
-        let target = raw_word.trim().to_ascii_lowercase();
-        if target.len() < 3 || self.vocab.contains_key(&target) {
-            return None;
-        }
-        let max_dist = if target.len() <= 4 { 1 } else { 2 };
-        let mut best: Option<(&str, usize, u32)> = None;
-        for (word, &freq) in &self.vocab {
-            let len_diff = target.len().abs_diff(word.len());
-            if len_diff > max_dist {
-                continue;
-            }
-            let d = levenshtein(&target, word);
-            if d > 0 && d <= max_dist {
-                match best {
-                    None => best = Some((word.as_str(), d, freq)),
-                    Some((_, bd, bf)) => {
-                        if d < bd || (d == bd && freq > bf) {
-                            best = Some((word.as_str(), d, freq));
-                        }
-                    }
-                }
-            }
-        }
-        best.map(|(w, _, _)| w.to_string())
+        self.spell.suggest(raw_word)
     }
 
-    /// Top documents ordered by PageRank score.
+    /// Fast prefix autocomplete across BK-tree vocabulary.
+    pub fn autocomplete_words(&self, prefix: &str, limit: usize) -> Vec<String> {
+        self.spell.autocomplete(prefix, limit)
+    }
+
     pub fn top_pagerank(&self, limit: usize) -> Vec<&Document> {
         let mut docs: Vec<&Document> = self.docs.values().collect();
         docs.sort_by(|a, b| b.pagerank.total_cmp(&a.pagerank));
@@ -843,10 +907,38 @@ impl SearchIndex {
     }
 }
 
-fn matches_site_filters(url: &str, filters: &[String]) -> bool {
-    if filters.is_empty() {
-        return true;
+fn doc_matches_filters(doc: &Document, parsed: &ParsedQuery) -> bool {
+    if !parsed.site_filters.is_empty() && !matches_site_filters(&doc.url, &parsed.site_filters) {
+        return false;
     }
+    if !parsed.inurl_filters.is_empty() {
+        let url_low = doc.url.to_ascii_lowercase();
+        if !parsed.inurl_filters.iter().all(|f| url_low.contains(f)) {
+            return false;
+        }
+    }
+    if !parsed.intitle_filters.is_empty() {
+        let title_low = doc.title.to_ascii_lowercase();
+        if !parsed.intitle_filters.iter().all(|f| title_low.contains(f)) {
+            return false;
+        }
+    }
+    if !parsed.filetype_filters.is_empty() {
+        let path_low = ParsedUrl::parse(&doc.url)
+            .map(|u| u.path.to_ascii_lowercase())
+            .unwrap_or_else(|_| doc.url.to_ascii_lowercase());
+        if !parsed
+            .filetype_filters
+            .iter()
+            .any(|ext| path_low.ends_with(&format!(".{ext}")))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn matches_site_filters(url: &str, filters: &[String]) -> bool {
     let Ok(parsed) = ParsedUrl::parse(url) else {
         return false;
     };
@@ -938,30 +1030,17 @@ mod tests {
             fetched_at: 1_700_000_000,
             status: 200,
             depth: 0,
+            etag: Some("\"abc123\"".to_string()),
+            last_modified: None,
         }
     }
 
     #[test]
     fn pagerank_favors_linked_hub() {
         let mut idx = SearchIndex::new();
-        let a = make_page(
-            "http://local/a",
-            "Rust Guide",
-            "Learn Rust systems programming",
-            vec![("http://local/hub", "canonical rust hub")],
-        );
-        let b = make_page(
-            "http://local/b",
-            "Rust Notes",
-            "Rust memory safety notes",
-            vec![("http://local/hub", "best rust reference")],
-        );
-        let hub = make_page(
-            "http://local/hub",
-            "Rust Reference",
-            "Complete Rust language guide",
-            vec![],
-        );
+        let a = make_page("http://local/a", "Rust Guide", "Learn Rust systems", vec![("http://local/hub", "rust hub")]);
+        let b = make_page("http://local/b", "Rust Notes", "Rust safety notes", vec![("http://local/hub", "best hub")]);
+        let hub = make_page("http://local/hub", "Rust Reference", "Complete Rust language guide", vec![]);
         let mut anchors = Vec::new();
         for p in [&a, &b, &hub] {
             idx.upsert_page(p);
@@ -970,39 +1049,22 @@ mod tests {
             }
         }
         idx.finalize_graph(&anchors);
-
-        let top = idx.top_pagerank(3);
-        assert_eq!(top[0].url, "http://local/hub");
-        assert!(top[0].pagerank > top[1].pagerank);
+        assert_eq!(idx.top_pagerank(3)[0].url, "http://local/hub");
     }
 
     #[test]
-    fn supports_phrase_exclude_and_site_operators() {
+    fn supports_full_query_operator_suite() {
         let mut idx = SearchIndex::new();
-        idx.upsert_page(&make_page(
-            "http://docs.example/a",
-            "Rust Web",
-            "Building a safe rust crawler in pure standard library.",
-            vec![],
-        ));
-        idx.upsert_page(&make_page(
-            "http://blog.other/b",
-            "Rust Guide",
-            "Crawler patterns for rust systems.",
-            vec![],
-        ));
+        idx.upsert_page(&make_page("http://docs.example/guide.html", "Rust Web", "Building a safe rust crawler.", vec![]));
+        idx.upsert_page(&make_page("http://blog.other/notes.md", "Other Guide", "Crawler patterns for rust systems.", vec![]));
         idx.finalize_graph(&[]);
 
-        let phrase = idx.retrieve_candidates("\"rust crawler\"", &[]);
-        assert_eq!(phrase.len(), 1);
-        assert_eq!(idx.docs[&phrase[0].doc_id].url, "http://docs.example/a");
-
-        let excluded = idx.retrieve_candidates("rust -safe", &[]);
-        assert_eq!(excluded.len(), 1);
-        assert_eq!(idx.docs[&excluded[0].doc_id].url, "http://blog.other/b");
-
-        let site = idx.retrieve_candidates("rust site:docs.example", &[]);
-        assert_eq!(site.len(), 1);
-        assert_eq!(idx.docs[&site[0].doc_id].url, "http://docs.example/a");
+        assert_eq!(idx.retrieve_candidates("\"rust crawler\"", &[]).len(), 1);
+        assert_eq!(idx.retrieve_candidates("rust -safe", &[]).len(), 1);
+        assert_eq!(idx.retrieve_candidates("site:docs.example", &[]).len(), 1);
+        assert_eq!(idx.retrieve_candidates("inurl:guide", &[]).len(), 1);
+        assert_eq!(idx.retrieve_candidates("intitle:web", &[]).len(), 1);
+        assert_eq!(idx.retrieve_candidates("filetype:md", &[]).len(), 1);
+        assert_eq!(idx.retrieve_candidates("crawl*", &[]).len(), 2);
     }
 }

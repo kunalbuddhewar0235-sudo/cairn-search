@@ -13,6 +13,7 @@ struct Rule {
 pub struct RobotsPolicy {
     rules: Vec<Rule>,
     pub crawl_delay: Option<Duration>,
+    pub sitemaps: Vec<String>,
 }
 
 impl RobotsPolicy {
@@ -33,6 +34,7 @@ impl RobotsPolicy {
         }
 
         let mut groups: Vec<Group> = Vec::new();
+        let mut sitemaps: Vec<String> = Vec::new();
         let mut current = Group::default();
         let mut saw_rule = false;
 
@@ -48,6 +50,11 @@ impl RobotsPolicy {
             let value = value_raw.trim();
 
             match field.as_str() {
+                "sitemap" => {
+                    if !value.is_empty() && sitemaps.len() < 8 {
+                        sitemaps.push(value.to_string());
+                    }
+                }
                 "user-agent" => {
                     if saw_rule && !current.agents.is_empty() {
                         groups.push(current);
@@ -119,11 +126,13 @@ impl RobotsPolicy {
             Self {
                 rules: specific_rules,
                 crawl_delay: specific_delay.or(wildcard_delay),
+                sitemaps,
             }
         } else {
             Self {
                 rules: wildcard_rules,
                 crawl_delay: wildcard_delay,
+                sitemaps,
             }
         }
     }

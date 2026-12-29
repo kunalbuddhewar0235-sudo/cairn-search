@@ -1,17 +1,23 @@
-//! High-level Cairn search engine facade coordinating crawling, indexing,
-//! adaptive learning-to-rank, query expansion, and persistence.
+//! High-level Cairn search engine facade (v0.2.0):
+//! WAL replay & compaction, retrieval candidate cache, Top-K partial sort,
+//! conditional-GET + sitemap crawling, instant answers, autocomplete, and safety checks.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::crawler::{self, CrawlConfig, CrawlReport};
 use crate::html::build_snippet;
-use crate::index::{DocId, Document, SearchIndex};
+use crate::index::{CandidateMatch, DocId, Document, ParsedQuery, SearchIndex};
+use crate::instant::{compute_instant_answer, InstantAnswer};
 use crate::json::Json;
 use crate::learning::{
     unix_now, FeedbackOutcome, LearningEngine, RankFeatures, FEATURE_NAMES, NUM_FEATURES,
 };
 use crate::storage::{load_state, save_state};
+use crate::wal::{append_wal, clear_wal, read_wal, wal_size_bytes, WalOp};
+
+const MAX_RETRIEVAL_CACHE: usize = 256;
+const WAL_AUTO_COMPACT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Single ranked search hit with optional per-feature explanation.
 #[derive(Debug, Clone)]
@@ -40,14 +46,23 @@ pub struct SearchResponse {
     pub expanded_terms: Vec<(String, f64)>,
     pub spell_suggestions: Vec<(String, String)>,
     pub related_queries: Vec<String>,
+    pub instant_answer: Option<InstantAnswer>,
     pub adapted: bool,
 }
 
-/// Main Cairn engine combining the inverted index, online learner, and optional disk backing.
+/// Instant suggestion bundle returned as the user types.
+#[derive(Debug, Clone, Default)]
+pub struct SuggestResponse {
+    pub instant_answer: Option<InstantAnswer>,
+    pub suggestions: Vec<String>,
+}
+
+/// Main Cairn engine combining the inverted index, online learner, WAL, and fast retrieval cache.
 pub struct CairnEngine {
     pub index: SearchIndex,
     pub learner: LearningEngine,
     pub state_path: Option<PathBuf>,
+    retrieval_cache: HashMap<String, Vec<CandidateMatch>>,
 }
 
 impl Default for CairnEngine {
@@ -62,34 +77,93 @@ impl CairnEngine {
             index: SearchIndex::new(),
             learner: LearningEngine::new(),
             state_path,
+            retrieval_cache: HashMap::new(),
         }
     }
 
-    /// Open an engine backed by `state_path`, loading existing state if present.
+    /// Open an engine backed by `state_path`, loading the base snapshot and replaying any `.wal`.
     pub fn open(state_path: impl AsRef<Path>) -> Result<Self, String> {
         let path = state_path.as_ref().to_path_buf();
-        if path.exists() {
-            let (index, learner) = load_state(&path)?;
-            Ok(Self {
-                index,
-                learner,
-                state_path: Some(path),
-            })
+        let (index, mut learner) = if path.exists() {
+            load_state(&path)?
         } else {
-            Ok(Self::new(Some(path)))
+            (SearchIndex::new(), LearningEngine::new())
+        };
+
+        // Replay durable WAL mutations appended since the last snapshot compaction.
+        let ops = read_wal(&path);
+        for op in ops {
+            match op {
+                WalOp::Click {
+                    query_id,
+                    doc_id,
+                    dwell_secs,
+                } => {
+                    let keys = index
+                        .doc_key_stems
+                        .get(&doc_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let _ = learner.record_click(query_id, doc_id, dwell_secs, &keys);
+                }
+                WalOp::Rate {
+                    query_id,
+                    doc_id,
+                    rating,
+                } => {
+                    if index.docs.contains_key(&doc_id) {
+                        let keys = index
+                            .doc_key_stems
+                            .get(&doc_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        let _ = learner.record_rating(query_id, doc_id, rating, &keys);
+                    }
+                }
+                WalOp::ResetLearning => learner.reset(),
+            }
         }
+
+        Ok(Self {
+            index,
+            learner,
+            state_path: Some(path),
+            retrieval_cache: HashMap::new(),
+        })
     }
 
-    /// Persist current index and learning state if a state path is configured.
+    /// Persist full binary snapshot atomically and clear any replayed WAL.
     pub fn save(&self) -> Result<(), String> {
         match &self.state_path {
-            Some(path) => save_state(path, &self.index, &self.learner),
+            Some(path) => {
+                save_state(path, &self.index, &self.learner)?;
+                let _ = clear_wal(path);
+                Ok(())
+            }
             None => Ok(()),
         }
     }
 
-    /// Crawl `seeds` using adaptive priorities learned from past user searches,
-    /// index all discovered pages, preserve prior anchor text, and recompute PageRank.
+    /// Explicitly compact the append-only WAL into the base snapshot file.
+    pub fn compact(&self) -> Result<u64, String> {
+        let Some(path) = &self.state_path else {
+            return Ok(0);
+        };
+        let reclaimed = wal_size_bytes(path);
+        save_state(path, &self.index, &self.learner)?;
+        clear_wal(path)?;
+        Ok(reclaimed)
+    }
+
+    /// Current companion WAL byte size on disk.
+    pub fn wal_bytes(&self) -> u64 {
+        self.state_path
+            .as_deref()
+            .map(wal_size_bytes)
+            .unwrap_or(0)
+    }
+
+    /// Crawl `seeds` using adaptive priorities, sitemaps, and conditional-GET validators.
     pub fn crawl(&mut self, seeds: &[String], config: &CrawlConfig) -> CrawlReport {
         let doc_urls: HashMap<DocId, String> = self
             .index
@@ -98,40 +172,43 @@ impl CairnEngine {
             .map(|(&id, doc)| (id, doc.url.clone()))
             .collect();
         let priorities = self.learner.crawl_priorities(&doc_urls);
+        let validators = self.index.url_validators();
 
-        let report = crawler::crawl(seeds, config, &priorities);
+        let report = crawler::crawl_with_validators(seeds, config, &priorities, &validators);
 
-        // Preserve existing anchors while merging in newly crawled anchors.
-        let mut seen_anchors: HashSet<(String, String)> = HashSet::new();
-        let mut all_anchors: Vec<(String, String)> = Vec::new();
-        for doc in self.index.docs.values() {
-            for a in &doc.incoming_anchors {
-                let pair = (doc.url.clone(), a.clone());
-                if seen_anchors.insert(pair.clone()) {
-                    all_anchors.push(pair);
-                }
-            }
-        }
-        for page in &report.pages {
-            self.index.upsert_page(page);
-            for link in &page.links {
-                if !link.nofollow && !link.anchor_text.trim().is_empty() {
-                    let pair = (link.url.clone(), link.anchor_text.clone());
+        if !report.pages.is_empty() {
+            let mut seen_anchors: HashSet<(String, String)> = HashSet::new();
+            let mut all_anchors: Vec<(String, String)> = Vec::new();
+            for doc in self.index.docs.values() {
+                for a in &doc.incoming_anchors {
+                    let pair = (doc.url.clone(), a.clone());
                     if seen_anchors.insert(pair.clone()) {
                         all_anchors.push(pair);
                     }
                 }
             }
+            for page in &report.pages {
+                self.index.upsert_page(page);
+                for link in &page.links {
+                    if !link.nofollow && !link.anchor_text.trim().is_empty() {
+                        let pair = (link.url.clone(), link.anchor_text.clone());
+                        if seen_anchors.insert(pair.clone()) {
+                            all_anchors.push(pair);
+                        }
+                    }
+                }
+            }
+            self.index.finalize_graph(&all_anchors);
+            self.retrieval_cache.clear();
         }
-        self.index.finalize_graph(&all_anchors);
         report
     }
 
-    /// Run a search query. When `adapt` is true, learned LTR weights, CTR, dwell,
-    /// term associations, and exploration bonuses all shape the ranking.
+    /// Execute a search with instant answers, query operators, retrieval caching, and partial Top-K sorting.
     pub fn search(&mut self, query: &str, limit: usize, adapt: bool) -> SearchResponse {
         let trimmed = query.trim();
-        let parsed_q = crate::index::ParsedQuery::parse(trimmed);
+        let instant_answer = compute_instant_answer(trimmed);
+        let parsed_q = ParsedQuery::parse(trimmed);
         let q_stems = parsed_q.positive_stems.clone();
         let sig = if q_stems.is_empty() {
             String::new()
@@ -148,7 +225,25 @@ impl CairnEngine {
             Vec::new()
         };
 
-        let candidates = self.index.retrieve_candidates(trimmed, &expanded_terms);
+        // Fast candidate cache keyed by query + expansion terms (invalidated on index/learning mutations).
+        let cache_key = format!(
+            "{}|{:?}",
+            trimmed,
+            expanded_terms
+                .iter()
+                .map(|(t, w)| (t.as_str(), (*w * 100.0) as i32))
+                .collect::<Vec<_>>()
+        );
+        let candidates = if let Some(cached) = self.retrieval_cache.get(&cache_key) {
+            cached.clone()
+        } else {
+            let computed = self.index.retrieve_candidates(trimmed, &expanded_terms);
+            if self.retrieval_cache.len() >= MAX_RETRIEVAL_CACHE {
+                self.retrieval_cache.clear();
+            }
+            self.retrieval_cache.insert(cache_key, computed.clone());
+            computed
+        };
         let total_matches = candidates.len();
 
         let weights = if adapt {
@@ -157,7 +252,7 @@ impl CairnEngine {
             self.learner.initial_weights
         };
 
-        let mut scored: Vec<(f64, RankFeatures, [f64; NUM_FEATURES], crate::index::CandidateMatch)> =
+        let mut scored: Vec<(f64, RankFeatures, [f64; NUM_FEATURES], CandidateMatch)> =
             Vec::with_capacity(candidates.len());
 
         for cand in candidates {
@@ -204,9 +299,13 @@ impl CairnEngine {
             scored.push((total_score, features, contributions, cand));
         }
 
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // Fast Top-K partial selection when total matches exceeds requested limit.
         let top_n = limit.clamp(1, 100);
-        scored.truncate(top_n);
+        if scored.len() > top_n {
+            scored.select_nth_unstable_by(top_n, |a, b| b.0.total_cmp(&a.0));
+            scored.truncate(top_n);
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
 
         let displayed_for_log: Vec<(DocId, RankFeatures)> = scored
             .iter()
@@ -239,12 +338,13 @@ impl CairnEngine {
             }
         }
 
-        // Spelling suggestions for unknown positive query words when results are sparse.
+        // Fast BK-tree + trigram spelling suggestions for sparse queries.
         let mut spell_suggestions = Vec::new();
-        if hits.len() < 3 {
+        if hits.len() < 3 && instant_answer.is_none() {
             for raw_word in trimmed.split_whitespace() {
                 if raw_word.starts_with('-')
-                    || raw_word.to_ascii_lowercase().starts_with("site:")
+                    || raw_word.contains(':')
+                    || raw_word.ends_with('*')
                 {
                     continue;
                 }
@@ -259,8 +359,6 @@ impl CairnEngine {
         }
 
         let related_queries = self.learner.related_queries(trimmed, 4);
-
-        // Map stems back to most frequent corpus surface words for human-friendly display.
         let expanded_terms_display: Vec<(String, f64)> = expanded_terms
             .iter()
             .map(|(stem, w)| (self.index.display_word(stem), *w))
@@ -274,18 +372,77 @@ impl CairnEngine {
             expanded_terms: expanded_terms_display,
             spell_suggestions,
             related_queries,
+            instant_answer,
             adapted: adapt,
         }
     }
 
-    /// Serialize current state into bytes so callers can flush to disk outside locks.
+    /// Sub-millisecond autocomplete & instant-answer suggestions as the user types.
+    pub fn autocomplete(&self, prefix: &str, limit: usize) -> SuggestResponse {
+        let trimmed = prefix.trim();
+        let instant_answer = compute_instant_answer(trimmed);
+        if trimmed.is_empty() || limit == 0 {
+            return SuggestResponse {
+                instant_answer,
+                suggestions: Vec::new(),
+            };
+        }
+        let low = trimmed.to_ascii_lowercase();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+
+        // 1. Matching document titles
+        for doc in self.index.docs.values() {
+            if doc.title.to_ascii_lowercase().contains(&low) && seen.insert(doc.title.clone()) {
+                out.push(doc.title.clone());
+                if out.len() >= limit {
+                    return SuggestResponse {
+                        instant_answer,
+                        suggestions: out,
+                    };
+                }
+            }
+        }
+        // 2. Learned reformulations matching prefix
+        for (_, to) in self.learner.reformulations.keys() {
+            if to.to_ascii_lowercase().starts_with(&low) && seen.insert(to.clone()) {
+                out.push(to.clone());
+                if out.len() >= limit {
+                    return SuggestResponse {
+                        instant_answer,
+                        suggestions: out,
+                    };
+                }
+            }
+        }
+        // 3. Fast BK-tree/trigram vocab prefix completions
+        let last_word = low.split_whitespace().next_back().unwrap_or(&low);
+        let leading = low
+            .rsplit_once(char::is_whitespace)
+            .map(|(p, _)| format!("{p} "))
+            .unwrap_or_default();
+        for w in self.index.autocomplete_words(last_word, limit) {
+            let candidate = format!("{leading}{w}");
+            if seen.insert(candidate.clone()) {
+                out.push(candidate);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        SuggestResponse {
+            instant_answer,
+            suggestions: out,
+        }
+    }
+
     pub fn serialize_snapshot(&self) -> Option<(PathBuf, Vec<u8>)> {
         self.state_path
             .as_ref()
             .map(|p| (p.clone(), crate::storage::serialize_state(&self.index, &self.learner)))
     }
 
-    /// Record a click on a document from a recent query, updating LTR weights & associations.
+    /// Record click feedback and append to WAL in O(1) microseconds (auto-compacting past threshold).
     pub fn record_click(
         &mut self,
         query_id: u64,
@@ -298,11 +455,28 @@ impl CairnEngine {
             .get(&doc_id)
             .cloned()
             .unwrap_or_default();
-        self.learner
-            .record_click(query_id, doc_id, dwell_secs, &key_stems)
+        let out = self
+            .learner
+            .record_click(query_id, doc_id, dwell_secs, &key_stems)?;
+        if !out.deduplicated {
+            self.retrieval_cache.clear();
+            if let Some(path) = self.state_path.clone() {
+                let _ = append_wal(
+                    &path,
+                    &WalOp::Click {
+                        query_id,
+                        doc_id,
+                        dwell_secs,
+                    },
+                );
+                if wal_size_bytes(&path) >= WAL_AUTO_COMPACT_BYTES {
+                    let _ = self.compact();
+                }
+            }
+        }
+        Ok(out)
     }
 
-    /// Convenience helper for CLI click feedback by 1-based rank.
     pub fn record_click_by_rank(
         &mut self,
         query_id: u64,
@@ -323,7 +497,6 @@ impl CairnEngine {
         self.record_click(query_id, doc_id, dwell_secs)
     }
 
-    /// Record an explicit thumbs-up (`+1`) or thumbs-down (`-1`) rating.
     pub fn record_rating(
         &mut self,
         query_id: Option<u64>,
@@ -339,26 +512,46 @@ impl CairnEngine {
             .get(&doc_id)
             .cloned()
             .unwrap_or_default();
-        Ok(self
+        let out = self
             .learner
-            .record_rating(query_id, doc_id, rating, &key_stems))
+            .record_rating(query_id, doc_id, rating, &key_stems);
+        self.retrieval_cache.clear();
+        if let Some(path) = self.state_path.clone() {
+            let _ = append_wal(
+                &path,
+                &WalOp::Rate {
+                    query_id,
+                    doc_id,
+                    rating,
+                },
+            );
+            if wal_size_bytes(&path) >= WAL_AUTO_COMPACT_BYTES {
+                let _ = self.compact();
+            }
+        }
+        Ok(out)
     }
 
-    /// Reset all learned weights and interaction stats while keeping crawled pages.
     pub fn reset_learning(&mut self) {
         self.learner.reset();
+        self.retrieval_cache.clear();
+        if let Some(path) = &self.state_path {
+            let _ = append_wal(path, &WalOp::ResetLearning);
+        }
     }
 
     pub fn document(&self, doc_id: DocId) -> Option<&Document> {
         self.index.docs.get(&doc_id)
     }
 
-    /// Build a JSON summary of engine health, quality metrics, learned weights, and associations.
     pub fn stats_json(&self) -> Json {
         let mut root = Json::object();
+        root.insert("version", Json::String(env!("CARGO_PKG_VERSION").to_string()));
         root.insert("documents", Json::Number(self.index.doc_count() as f64));
         root.insert("unique_terms", Json::Number(self.index.term_count() as f64));
         root.insert("vocabulary_size", Json::Number(self.index.vocab.len() as f64));
+        root.insert("wal_bytes", Json::Number(self.wal_bytes() as f64));
+        root.insert("tls_backend", Json::String(tls_backend_name().to_string()));
         root.insert("total_searches", Json::Number(self.learner.total_searches as f64));
         root.insert("total_clicks", Json::Number(self.learner.total_clicks as f64));
         root.insert("total_ratings", Json::Number(self.learner.total_ratings as f64));
@@ -402,8 +595,8 @@ impl CairnEngine {
             .into_iter()
             .map(|(src, dst, w)| {
                 let mut o = Json::object();
-                o.insert("from", Json::String(src));
-                o.insert("to", Json::String(dst));
+                o.insert("from", Json::String(self.index.display_word(&src)));
+                o.insert("to", Json::String(self.index.display_word(&dst)));
                 o.insert("weight", Json::Number(round4(w)));
                 o
             })
@@ -438,6 +631,14 @@ impl CairnEngine {
         root.insert("query", Json::String(resp.query.clone()));
         root.insert("adapted", Json::Bool(resp.adapted));
         root.insert("total_matches", Json::Number(resp.total_matches as f64));
+
+        if let Some(ans) = &resp.instant_answer {
+            let mut ao = Json::object();
+            ao.insert("kind", Json::String(ans.kind.to_string()));
+            ao.insert("expression", Json::String(ans.expression.clone()));
+            ao.insert("result", Json::String(ans.result.clone()));
+            root.insert("instant_answer", ao);
+        }
 
         let expanded: Vec<Json> = resp
             .expanded_terms
@@ -516,6 +717,12 @@ impl CairnEngine {
         o.insert("outgoing_link_count", Json::Number(doc.outgoing_urls.len() as f64));
         o.insert("depth", Json::Number(doc.depth as f64));
         o.insert("fetched_at", Json::Number(doc.fetched_at as f64));
+        if let Some(e) = &doc.etag {
+            o.insert("etag", Json::String(e.clone()));
+        }
+        if let Some(lm) = &doc.last_modified {
+            o.insert("last_modified", Json::String(lm.clone()));
+        }
         if let Some(stat) = self.learner.doc_stats.get(&doc_id) {
             let mut f = Json::object();
             f.insert("impressions", Json::Number(round4(stat.impressions)));
@@ -528,6 +735,14 @@ impl CairnEngine {
             o.insert("feedback", f);
         }
         Some(o)
+    }
+}
+
+pub fn tls_backend_name() -> &'static str {
+    if cfg!(feature = "rustls-tls") {
+        "rustls + aws-lc-rs (built-in TLS 1.3/1.2, post-quantum)"
+    } else {
+        "openssl-pipe (build with --features rustls-tls for built-in TLS)"
     }
 }
 

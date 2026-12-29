@@ -1,0 +1,24 @@
+[package]
+name = "cairn-search"
+version = "0.1.0"
+edition = "2024"
+description = "A zero-dependency, self-improving web search engine written in 100% safe Rust (beta toolchain)"
+license = "MIT OR Apache-2.0"
+keywords = ["search-engine", "crawler", "bm25", "learning-to-rank", "rust"]
+categories = ["command-line-utilities", "web-programming", "text-processing"]
+
+[lib]
+name = "cairn_search"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cairn"
+path = "src/main.rs"
+
+# Intentionally zero external dependencies: 100% pure Rust standard library.
+[dependencies]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

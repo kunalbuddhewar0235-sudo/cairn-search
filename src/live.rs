@@ -13,13 +13,18 @@
 //! and improve continuously from clicks, dwell time, and ratings.
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::html::decode_entities;
 use crate::http_client::{fetch, HttpConfig};
 use crate::json::Json;
 use crate::safety::inspect_url_safety;
 use crate::url::{percent_decode, ParsedUrl};
+
+const LIVE_TOTAL_DEADLINE: Duration = Duration::from_millis(5500);
+const LIVE_PROVIDER_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Single live web search result ready for display and automatic local indexing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,90 +35,134 @@ pub struct LiveSearchResult {
     pub source: &'static str,
 }
 
-/// Query public web search sources until up to `limit` clean keyword results are collected.
+/// Query public web search sources concurrently under a single shared deadline (`5.5 s`),
+/// merging unique safe hits in provider-priority order.
 pub fn live_keyword_search(query: &str, limit: usize) -> Vec<LiveSearchResult> {
     let trimmed = query.trim();
     if trimmed.is_empty() || limit == 0 {
         return Vec::new();
     }
     let encoded = percent_encode_component(trimmed);
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out: Vec<LiveSearchResult> = Vec::new();
-
     let web_cfg = HttpConfig {
         user_agent: "Mozilla/5.0".to_string(),
-        timeout: Duration::from_secs(6),
+        timeout: LIVE_PROVIDER_TIMEOUT,
         max_body_bytes: 1_500_000,
         max_redirects: 4,
         enable_openssl_tls: true,
-        block_private_ips: false,
+        block_private_ips: true,
+    };
+    let wiki_cfg = HttpConfig {
+        user_agent: "CairnSearch/0.3 (+https://github.com/kunalbuddhewar0235-sudo/cairn-search)"
+            .to_string(),
+        ..web_cfg.clone()
     };
 
-    // 1. DuckDuckGo HTML
-    if let Ok(resp) = fetch_url(&format!("https://html.duckduckgo.com/html/?q={encoded}"), &web_cfg)
-        && resp.status == 200
-    {
-        push_unique(&mut out, &mut seen, parse_ddg_html(&resp.text_lossy()), limit);
-    }
-
-    // 2. DuckDuckGo Lite fallback
-    if out.len() < 4
-        && let Ok(resp) = fetch_url(&format!("https://lite.duckduckgo.com/lite/?q={encoded}"), &web_cfg)
-        && resp.status == 200
-    {
-        push_unique(&mut out, &mut seen, parse_ddg_lite(&resp.text_lossy()), limit);
-    }
-
-    // 3. Mojeek HTML fallback
-    if out.len() < 4
-        && let Ok(resp) = fetch_url(&format!("https://www.mojeek.com/search?q={encoded}"), &web_cfg)
-        && resp.status == 200
-    {
-        push_unique(&mut out, &mut seen, parse_mojeek_html(&resp.text_lossy()), limit);
-    }
-
-    // 4. DuckDuckGo Instant Answer JSON (great for topics/definitions/entities)
-    if out.len() < limit
-        && let Ok(resp) = fetch_url(
-            &format!("https://api.duckduckgo.com/?q={encoded}&format=json&no_html=1&skip_disambig=1"),
-            &web_cfg,
-        )
-        && resp.status == 200
-    {
-        push_unique(&mut out, &mut seen, parse_ddg_instant_json(&resp.text_lossy()), limit);
-    }
-
-    // 5. Wikipedia API (requires descriptive User-Agent per Wikimedia policy)
-    if out.len() < limit {
-        let wiki_cfg = HttpConfig {
-            user_agent: "CairnSearch/0.3 (+https://github.com/kunalbuddhewar0235-sudo/cairn-search)"
-                .to_string(),
-            ..web_cfg
-        };
-        if let Ok(resp) = fetch_url(
-            &format!(
+    let jobs: Vec<(u8, String, HttpConfig, u8)> = vec![
+        (
+            0,
+            format!("https://html.duckduckgo.com/html/?q={encoded}"),
+            web_cfg.clone(),
+            0,
+        ),
+        (
+            1,
+            format!("https://lite.duckduckgo.com/lite/?q={encoded}"),
+            web_cfg.clone(),
+            1,
+        ),
+        (
+            2,
+            format!("https://www.mojeek.com/search?q={encoded}"),
+            web_cfg.clone(),
+            2,
+        ),
+        (
+            3,
+            format!("https://api.duckduckgo.com/?q={encoded}&format=json&no_html=1&skip_disambig=1"),
+            web_cfg,
+            3,
+        ),
+        (
+            4,
+            format!(
                 "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={encoded}&format=json&srlimit={}",
                 limit.min(8)
             ),
-            &wiki_cfg,
-        ) && resp.status == 200
-        {
-            push_unique(&mut out, &mut seen, parse_wiki_query_json(&resp.text_lossy()), limit);
+            wiki_cfg.clone(),
+            4,
+        ),
+        (
+            5,
+            format!(
+                "https://en.wikipedia.org/w/api.php?action=opensearch&search={encoded}&limit={}&format=json",
+                limit.min(6)
+            ),
+            wiki_cfg,
+            5,
+        ),
+    ];
+
+    let total_jobs = jobs.len();
+    let (tx, rx) = mpsc::channel::<(u8, Vec<LiveSearchResult>)>();
+    for (prio, url, cfg, parser_id) in jobs {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let parsed = match fetch_url(&url, &cfg) {
+                Ok(resp) if resp.status == 200 => {
+                    let body = resp.text_lossy();
+                    match parser_id {
+                        0 => parse_ddg_html(&body),
+                        1 => parse_ddg_lite(&body),
+                        2 => parse_mojeek_html(&body),
+                        3 => parse_ddg_instant_json(&body),
+                        4 => parse_wiki_query_json(&body),
+                        _ => parse_wiki_opensearch_json(&body),
+                    }
+                }
+                _ => Vec::new(),
+            };
+            let _ = tx.send((prio, parsed));
+        });
+    }
+    drop(tx);
+
+    let deadline = Instant::now() + LIVE_TOTAL_DEADLINE;
+    let mut buckets: Vec<Vec<LiveSearchResult>> = vec![Vec::new(); total_jobs];
+    let mut received = 0usize;
+    let mut primary_ready = false;
+
+    while received < total_jobs {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
         }
-        if out.len() < 3
-            && let Ok(resp) = fetch_url(
-                &format!(
-                    "https://en.wikipedia.org/w/api.php?action=opensearch&search={encoded}&limit={}&format=json",
-                    limit.min(6)
-                ),
-                &wiki_cfg,
-            )
-            && resp.status == 200
-        {
-            push_unique(&mut out, &mut seen, parse_wiki_opensearch_json(&resp.text_lossy()), limit);
+        let mut wait = deadline.saturating_duration_since(now);
+        // Once primary web hits arrive, allow a short grace window for companion APIs then return fast.
+        if primary_ready {
+            wait = wait.min(Duration::from_millis(250));
+        }
+        match rx.recv_timeout(wait) {
+            Ok((prio, items)) => {
+                if let Some(slot) = buckets.get_mut(prio as usize) {
+                    if prio == 0 && items.len() >= 4 {
+                        primary_ready = true;
+                    }
+                    *slot = items;
+                }
+                received += 1;
+            }
+            Err(_) => break,
         }
     }
 
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<LiveSearchResult> = Vec::new();
+    for items in buckets {
+        push_unique(&mut out, &mut seen, items, limit);
+        if out.len() >= limit {
+            break;
+        }
+    }
     out.truncate(limit);
     out
 }

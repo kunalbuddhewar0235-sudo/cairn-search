@@ -169,44 +169,52 @@ impl CairnEngine {
             .unwrap_or(0)
     }
 
-    /// Crawl `seeds` using adaptive priorities, sitemaps, and conditional-GET validators.
-    pub fn crawl(&mut self, seeds: &[String], config: &CrawlConfig) -> CrawlReport {
+    /// Snapshot adaptive priorities and conditional-GET validators so crawling can run without holding a lock.
+    pub fn prepare_crawl(&self) -> (HashMap<String, f64>, crawler::UrlValidators) {
         let doc_urls: HashMap<DocId, String> = self
             .index
             .docs
             .iter()
             .map(|(&id, doc)| (id, doc.url.clone()))
             .collect();
-        let priorities = self.learner.crawl_priorities(&doc_urls);
-        let validators = self.index.url_validators();
+        (self.learner.crawl_priorities(&doc_urls), self.index.url_validators())
+    }
 
-        let report = crawler::crawl_with_validators(seeds, config, &priorities, &validators);
-
-        if !report.pages.is_empty() {
-            let mut seen_anchors: HashSet<(String, String)> = HashSet::new();
-            let mut all_anchors: Vec<(String, String)> = Vec::new();
-            for doc in self.index.docs.values() {
-                for a in &doc.incoming_anchors {
-                    let pair = (doc.url.clone(), a.clone());
+    /// Merge pages discovered by an external crawl into the index, preserving existing anchors.
+    pub fn apply_crawl_report(&mut self, report: &CrawlReport) {
+        if report.pages.is_empty() {
+            return;
+        }
+        let mut seen_anchors: HashSet<(String, String)> = HashSet::new();
+        let mut all_anchors: Vec<(String, String)> = Vec::new();
+        for doc in self.index.docs.values() {
+            for a in &doc.incoming_anchors {
+                let pair = (doc.url.clone(), a.clone());
+                if seen_anchors.insert(pair.clone()) {
+                    all_anchors.push(pair);
+                }
+            }
+        }
+        for page in &report.pages {
+            self.index.upsert_page(page);
+            for link in &page.links {
+                if !link.nofollow && !link.anchor_text.trim().is_empty() {
+                    let pair = (link.url.clone(), link.anchor_text.clone());
                     if seen_anchors.insert(pair.clone()) {
                         all_anchors.push(pair);
                     }
                 }
             }
-            for page in &report.pages {
-                self.index.upsert_page(page);
-                for link in &page.links {
-                    if !link.nofollow && !link.anchor_text.trim().is_empty() {
-                        let pair = (link.url.clone(), link.anchor_text.clone());
-                        if seen_anchors.insert(pair.clone()) {
-                            all_anchors.push(pair);
-                        }
-                    }
-                }
-            }
-            self.index.finalize_graph(&all_anchors);
-            self.retrieval_cache.clear();
         }
+        self.index.finalize_graph(&all_anchors);
+        self.retrieval_cache.clear();
+    }
+
+    /// Crawl `seeds` using adaptive priorities, sitemaps, and conditional-GET validators.
+    pub fn crawl(&mut self, seeds: &[String], config: &CrawlConfig) -> CrawlReport {
+        let (priorities, validators) = self.prepare_crawl();
+        let report = crawler::crawl_with_validators(seeds, config, &priorities, &validators);
+        self.apply_crawl_report(&report);
         report
     }
 
@@ -654,7 +662,7 @@ impl CairnEngine {
             added += 1;
         }
         if added > 0 {
-            self.index.finalize_graph(&[]);
+            self.index.finalize_incremental();
             self.retrieval_cache.clear();
         }
         added

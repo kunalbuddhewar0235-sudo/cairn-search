@@ -472,6 +472,44 @@ fn api_suggest_instant_answers_and_security_headers() {
     let _ = handle.join();
 }
 
+#[test]
+fn ingest_live_results_preserves_existing_anchors() {
+    let site = start_demo_site().expect("demo site");
+    let mut engine = CairnEngine::new(None);
+    let cfg = CrawlConfig {
+        max_pages: 15,
+        max_depth: 3,
+        threads: 4,
+        politeness_delay: Duration::from_millis(2),
+        ..CrawlConfig::default()
+    };
+    engine.crawl(std::slice::from_ref(&site.base_url), &cfg);
+
+    let anchors_before: Vec<(u32, Vec<String>)> = engine
+        .index
+        .docs
+        .values()
+        .filter(|d| !d.incoming_anchors.is_empty())
+        .map(|d| (d.id, d.incoming_anchors.clone()))
+        .collect();
+    assert!(!anchors_before.is_empty(), "crawled demo site should have incoming anchors");
+
+    let live = vec![cairn_search::LiveSearchResult {
+        url: "https://example.org/fresh-guide".to_string(),
+        title: "Fresh Rust Guide".to_string(),
+        snippet: "Practical overview of safe systems code in Rust.".to_string(),
+        source: "ddg",
+    }];
+    assert_eq!(engine.ingest_live_results(&live), 1);
+
+    for (doc_id, expected) in anchors_before {
+        let actual = &engine.index.docs[&doc_id].incoming_anchors;
+        assert_eq!(actual, &expected, "doc {doc_id} incoming anchors must be preserved");
+    }
+    let resp = engine.search("fresh rust guide", 5, true);
+    assert!(resp.hits.iter().any(|h| h.url == "https://example.org/fresh-guide"));
+}
+
 fn send_raw_http(port: u16, request: &str) -> String {
     send_raw_http_full(port, request).2
 }

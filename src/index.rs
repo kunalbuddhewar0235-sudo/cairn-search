@@ -377,6 +377,22 @@ impl SearchIndex {
         self.compute_pagerank(40, 0.85, 1e-6);
     }
 
+    /// Incrementally index newly inserted/updated documents without wiping existing `incoming_anchors`.
+    pub fn finalize_incremental(&mut self) {
+        let dirty_ids: Vec<DocId> = self
+            .docs
+            .keys()
+            .copied()
+            .filter(|id| !self.doc_key_stems.contains_key(id))
+            .collect();
+        for id in dirty_ids {
+            self.remove_doc_index_entries(id);
+            self.index_document_fields(id);
+        }
+        self.compute_avg_lens();
+        self.compute_pagerank(40, 0.85, 1e-6);
+    }
+
     pub fn rebuild_all(&mut self) {
         let ids: Vec<DocId> = self.docs.keys().copied().collect();
         self.postings.clear();

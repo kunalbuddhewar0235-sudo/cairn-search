@@ -36,13 +36,14 @@ cargo run --release -- demo --serve 127.0.0.1:8080
 # Crawl a real website (respects robots.txt, throttles per host, skips SimHash duplicates)
 cargo run --release -- crawl http://example.com --max-pages 50 --max-depth 2 --threads 4
 
-# Search with per-feature score breakdown
-cargo run --release -- explain "rust async ranking"
+# Search with per-feature score breakdown or query operators
+cargo run --release -- explain "rust ranking"
+cargo run --release -- search "\"online learning\" -mirror site:127.0.0.1"
 
-# Give click feedback (persisted across CLI runs)
+# Give click feedback (persisted across CLI runs; rejects negative/non-finite dwell; deduplicates same query+doc)
 cargo run --release -- click 1 2 --rank --dwell 35
 
-# Inspect learned weights, top term associations, and PageRank hubs
+# Inspect learned weights, MRR quality metrics, surface-word associations, and PageRank hubs
 cargo run --release -- stats
 
 # Launch interactive search/crawl/learn REPL
@@ -51,16 +52,19 @@ cargo run --release -- repl
 
 ## HTTP JSON API
 
-Start the server with `cargo run --release -- serve --addr 127.0.0.1:8080`:
+Start the server with `cargo run --release -- serve --addr 127.0.0.1:8080` (uses a bounded 16-worker pool, returns `405 Method Not Allowed` with `Allow` headers on wrong verbs, supports chunked POST bodies, and flushes state snapshots outside the search mutex):
+
+- When bound to a non-loopback address, `/api/crawl` automatically blocks loopback, RFC 1918 private, link-local, multicast, and CGNAT IPs (checked after DNS resolution).
+- Set `CAIRN_API_TOKEN=<token>` to require `Authorization: Bearer <token>` on mutating endpoints (`/api/feedback/*`, `/api/crawl`, `/api/save`, `/api/reset-learning`).
 
 | Method & Path | Description |
 | --- | --- |
 | `GET /` or `GET /api/health` | Engine metadata & available routes |
-| `GET /api/search?q=...&limit=10&explain=true&adapt=true` | Ranked search hits, expanded terms, spelling suggestions, related queries, and optional feature contributions |
-| `POST /api/feedback/click` | `{"query_id": 1, "doc_id": 4, "dwell_secs": 30}` (or `"rank"` instead of `"doc_id"`) |
+| `GET /api/search?q=...&limit=10&explain=true&adapt=true` | Ranked hits (supports `"phrase"`, `-exclude`, `site:host`), surface-word expanded terms, spelling suggestions, related queries, and optional feature contributions |
+| `POST /api/feedback/click` | `{"query_id": 1, "doc_id": 4, "dwell_secs": 30}` (or `"rank"`; rejects negative/non-finite dwell; deduplicates repeated clicks per query) |
 | `POST /api/feedback/rate` | `{"query_id": 1, "doc_id": 4, "rating": 1}` (`1` or `-1`) |
-| `POST /api/crawl` | `{"seeds": ["http://..."], "max_pages": 40, "max_depth": 2, "same_domain": true}` |
-| `GET /api/stats` | Index metrics, learned LTR weight deltas, PageRank leaders, term associations, reformulations |
+| `POST /api/crawl` | `{"seeds": ["http://..."], "max_pages": 40, "max_depth": 2, "same_domain": true}` (`max_pages` must be `1..=500`) |
+| `GET /api/stats` | Index metrics, `mean_reciprocal_rank`, `recent_mrr`, `avg_click_rank`, learned LTR weight deltas, PageRank leaders, term associations, reformulations |
 | `GET /api/doc/<id>` | Indexed document metadata and feedback counters |
 | `POST /api/save` | Flush binary state atomically to disk |
 | `POST /api/reset-learning` | Reset learned weights & feedback while keeping crawled documents |
@@ -68,16 +72,16 @@ Start the server with `cargo run --release -- serve --addr 127.0.0.1:8080`:
 ## Project Layout
 
 - `src/text.rs` — tokenizer, stop words, stemmer, FNV-1a, SimHash-64, Levenshtein distance
-- `src/url.rs` — URL parser, relative resolver, canonicalizer, percent decoder
-- `src/html.rs` — pure-Rust HTML extractor, entity decoder, snippet builder
+- `src/url.rs` — URL parser, relative resolver, tracking-param stripping, canonicalizer, percent decoder
+- `src/html.rs` — pure-Rust HTML extractor (`<base href>`, same-host `<link rel="canonical">`), entity decoder, snippet builder
 - `src/robots.rs` — `robots.txt` parser with longest-match `Allow`/`Disallow`, wildcards, `$`, and `Crawl-delay`
-- `src/http_client.rs` — pure-Rust HTTP/1.1 client with chunked decoding, redirects, and optional strict OpenSSL TLS pipe
-- `src/crawler.rs` — multi-threaded polite crawler with adaptive priority queue and SimHash deduplication
-- `src/index.rs` — multi-field BM25F inverted index, positional proximity, PageRank, spelling suggestions
-- `src/learning.rs` — Bayesian CTR, dwell tracking, pairwise logistic LTR, term associations, reformulation graph
-- `src/storage.rs` — versioned binary state codec with FNV-1a checksum and atomic rename
-- `src/json.rs` — RFC 8259 JSON AST, parser, and serializer
-- `src/server.rs` — multi-threaded pure-Rust HTTP/1.1 JSON API server
+- `src/http_client.rs` — pure-Rust HTTP/1.1 client with chunked decoding, redirect loop & HTTPS-downgrade guards, DNS-pinned SSRF blocking, and deadline-enforced OpenSSL TLS pipe
+- `src/crawler.rs` — multi-threaded polite crawler with adaptive priority queue and 7-band exact LSH SimHash deduplication
+- `src/index.rs` — incremental multi-field BM25F inverted index, query operator parser, positional proximity, PageRank, surface-word mapping, spelling suggestions
+- `src/learning.rs` — Bayesian CTR, dwell validation & tracking, pairwise logistic LTR, per-query click dedup, MRR metrics, strict reformulation hygiene, stale entry pruning
+- `src/storage.rs` — versioned binary state codec (v3, reads v2) with FNV-1a checksum, finite-float & bounded-length validation, and atomic rename
+- `src/json.rs` — strict RFC 8259 JSON AST, parser (rejects `1e999`/leading zeros/deep nesting), and serializer
+- `src/server.rs` — bounded-pool pure-Rust HTTP/1.1 JSON API server with 405 semantics, chunked POST decoding, SSRF guard, and optional Bearer auth
 - `src/demo.rs` — embedded local hyperlinked HTML site for zero-internet demos and tests
 - `src/engine.rs` — `CairnEngine` orchestrator
 - `src/main.rs` — CLI and interactive REPL

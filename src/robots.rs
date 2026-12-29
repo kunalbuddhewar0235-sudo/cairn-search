@@ -76,10 +76,11 @@ impl RobotsPolicy {
                 }
                 "crawl-delay" => {
                     saw_rule = true;
-                    if let Ok(secs) = value.parse::<f64>() {
-                        if secs.is_finite() && secs >= 0.0 && secs <= 30.0 {
-                            current.crawl_delay = Some(Duration::from_secs_f64(secs));
-                        }
+                    if let Ok(secs) = value.parse::<f64>()
+                        && secs.is_finite()
+                        && (0.0..=30.0).contains(&secs)
+                    {
+                        current.crawl_delay = Some(Duration::from_secs_f64(secs));
                     }
                 }
                 _ => {}
@@ -209,5 +210,17 @@ mod tests {
         assert!(!policy.is_allowed("/api/data.json"));
         assert!(policy.is_allowed("/api/data.json?v=1"));
         assert_eq!(policy.crawl_delay, Some(Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn root_anchor_and_multi_wildcard() {
+        let txt = "
+            User-agent: CairnBot
+            Allow: /$
+            Disallow: /
+        ";
+        let policy = RobotsPolicy::parse(txt, "CairnBot/0.1");
+        assert!(policy.is_allowed("/"));
+        assert!(!policy.is_allowed("/about"));
     }
 }

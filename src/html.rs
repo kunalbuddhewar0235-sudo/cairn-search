@@ -19,6 +19,7 @@ pub struct ExtractedPage {
     pub headings: String,
     pub body: String,
     pub links: Vec<ExtractedLink>,
+    pub canonical_url: Option<String>,
     pub noindex: bool,
     pub nofollow: bool,
 }
@@ -26,6 +27,7 @@ pub struct ExtractedPage {
 /// Parse raw HTML into structured searchable fields and resolved links.
 pub fn extract_html(html: &str, base_url: Option<&ParsedUrl>) -> ExtractedPage {
     let mut page = ExtractedPage::default();
+    let mut effective_base = base_url.cloned();
     let bytes = html.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -89,6 +91,41 @@ pub fn extract_html(html: &str, base_url: Option<&ParsedUrl>) -> ExtractedPage {
 
                 match tag_name.as_str() {
                     "title" => in_title = true,
+                    "base" => {
+                        let attrs = parse_attributes(attrs_str);
+                        if let Some(href) = attr_value(&attrs, "href") {
+                            let decoded = decode_entities(href);
+                            let resolved = match base_url {
+                                Some(b) => b.resolve(&decoded),
+                                None => ParsedUrl::parse(&decoded).ok(),
+                            };
+                            if let Some(u) = resolved {
+                                effective_base = Some(u);
+                            }
+                        }
+                    }
+                    "link" => {
+                        let attrs = parse_attributes(attrs_str);
+                        let rel = attr_value(&attrs, "rel")
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if rel.split_whitespace().any(|r| r == "canonical")
+                            && let Some(href) = attr_value(&attrs, "href")
+                        {
+                            let decoded = decode_entities(href);
+                            let resolved = match effective_base.as_ref() {
+                                Some(b) => b.resolve(&decoded),
+                                None => ParsedUrl::parse(&decoded).ok(),
+                            };
+                            if let Some(canon) = resolved {
+                                let same_origin_ok = base_url
+                                    .is_none_or(|b| b.same_host(&canon));
+                                if same_origin_ok && page.canonical_url.is_none() {
+                                    page.canonical_url = Some(canon.canonical());
+                                }
+                            }
+                        }
+                    }
                     "h1" | "h2" | "h3" => {
                         in_heading = true;
                         push_space(&mut body_buf);
@@ -127,7 +164,7 @@ pub fn extract_html(html: &str, base_url: Option<&ParsedUrl>) -> ExtractedPage {
                                 .unwrap_or("")
                                 .to_ascii_lowercase();
                             let nofollow = rel.split_whitespace().any(|r| r == "nofollow");
-                            let resolved = match base_url {
+                            let resolved = match effective_base.as_ref() {
                                 Some(base) => base.resolve(&decoded_href).map(|u| u.canonical()),
                                 None => ParsedUrl::parse(&decoded_href).ok().map(|u| u.canonical()),
                             };

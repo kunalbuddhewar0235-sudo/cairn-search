@@ -16,6 +16,9 @@ impl ParsedUrl {
     /// Parse an absolute HTTP or HTTPS URL.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
+        if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("control character in URL".to_string());
+        }
         let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
             ("http".to_string(), r)
         } else if let Some(r) = trimmed.strip_prefix("https://") {
@@ -74,17 +77,21 @@ impl ParsedUrl {
             (host_port.to_ascii_lowercase(), default_port)
         };
 
-        if host.is_empty() {
-            return Err(format!("empty host in URL: {trimmed}"));
+        if host.is_empty() || host.chars().any(char::is_whitespace) {
+            return Err(format!("invalid host in URL: {trimmed}"));
+        }
+        if port == 0 {
+            return Err(format!("invalid port 0 in URL: {trimmed}"));
         }
 
-        let (raw_path, query) = if let Some((p, q)) = path_and_query.split_once('?') {
-            (p, if q.is_empty() { None } else { Some(q.to_string()) })
+        let (raw_path, raw_query) = if let Some((p, q)) = path_and_query.split_once('?') {
+            (p, if q.is_empty() { None } else { Some(q) })
         } else {
             (path_and_query, None)
         };
 
         let path = normalize_path(if raw_path.is_empty() { "/" } else { raw_path });
+        let query = raw_query.and_then(canonicalize_query);
 
         Ok(Self {
             scheme,
@@ -125,8 +132,8 @@ impl ParsedUrl {
         }
 
         let no_frag = h.split('#').next().unwrap_or(h);
-        let (rel_path, query) = match no_frag.split_once('?') {
-            Some((p, q)) => (p, if q.is_empty() { None } else { Some(q.to_string()) }),
+        let (rel_path, raw_query) = match no_frag.split_once('?') {
+            Some((p, q)) => (p, if q.is_empty() { None } else { Some(q) }),
             None => (no_frag, None),
         };
 
@@ -145,7 +152,7 @@ impl ParsedUrl {
             host: self.host.clone(),
             port: self.port,
             path: combined_path,
-            query,
+            query: raw_query.and_then(canonicalize_query),
         })
     }
 
@@ -216,6 +223,31 @@ impl fmt::Display for ParsedUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.canonical())
     }
+}
+
+/// Strip common analytics/tracking query parameters and sort remaining pairs canonically.
+fn canonicalize_query(raw: &str) -> Option<String> {
+    let mut pairs: Vec<&str> = raw
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| {
+            let key = pair
+                .split_once('=')
+                .map(|(k, _)| k)
+                .unwrap_or(*pair)
+                .to_ascii_lowercase();
+            !(key.starts_with("utm_")
+                || matches!(
+                    key.as_str(),
+                    "fbclid" | "gclid" | "msclkid" | "mc_cid" | "mc_eid" | "ref_src"
+                ))
+        })
+        .collect();
+    if pairs.is_empty() {
+        return None;
+    }
+    pairs.sort_unstable();
+    Some(pairs.join("&"))
 }
 
 /// Resolve `.` and `..` segments and collapse duplicate slashes.
@@ -335,5 +367,13 @@ mod tests {
     #[test]
     fn percent_decode_query() {
         assert_eq!(percent_decode("rust+search%20engine%21"), "rust search engine!");
+    }
+
+    #[test]
+    fn strips_tracking_params_and_rejects_port_zero() {
+        let u = ParsedUrl::parse("http://example.com/post?b=2&utm_source=x&fbclid=y&a=1").unwrap();
+        assert_eq!(u.canonical(), "http://example.com/post?a=1&b=2");
+        assert!(ParsedUrl::parse("http://example.com:0/").is_err());
+        assert!(ParsedUrl::parse("http://example.com/\nfoo").is_err());
     }
 }

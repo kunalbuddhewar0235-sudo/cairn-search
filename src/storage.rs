@@ -1,19 +1,28 @@
-//! Zero-dependency versioned binary persistence with FNV-1a integrity checksum
-//! and atomic temp-file swap.
+//! Zero-dependency versioned binary persistence with FNV-1a integrity checksum,
+//! bounded allocation validation, finite-float guards, and atomic temp-file swap.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
 
 use crate::index::{DocId, Document, SearchIndex};
-use crate::learning::{FeedbackStat, LearningEngine, QuerySnapshot, RankFeatures, NUM_FEATURES};
+use crate::learning::{
+    FeedbackStat, LastQueryState, LearningEngine, QuerySnapshot, RankFeatures, NUM_FEATURES,
+};
 use crate::text::fnv1a_64;
 
 const MAGIC: &[u8; 6] = b"CAIRN1";
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 
-/// Persist both the search index and online learning state atomically.
-pub fn save_state(path: &Path, index: &SearchIndex, learner: &LearningEngine) -> Result<(), String> {
+const MAX_DOCS: usize = 5_000_000;
+const MAX_LIST_LEN: usize = 2_000_000;
+const MAX_STR_LEN: usize = 16 * 1024 * 1024;
+const MAX_STATE_FILE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Serialize index and learning state into a checksummed byte buffer in memory.
+/// Separating serialization from disk I/O lets the HTTP server drop its mutex before `fsync`.
+pub fn serialize_state(index: &SearchIndex, learner: &LearningEngine) -> Vec<u8> {
     let mut buf = Vec::with_capacity(64 * 1024);
     buf.extend_from_slice(MAGIC);
     write_u32(&mut buf, FORMAT_VERSION);
@@ -59,6 +68,14 @@ pub fn save_state(path: &Path, index: &SearchIndex, learner: &LearningEngine) ->
     write_u64(&mut buf, learner.total_ratings);
     write_u64(&mut buf, learner.total_ltr_updates);
 
+    // Online quality metrics (v3)
+    write_u64(&mut buf, learner.click_rank_sum);
+    write_f64(&mut buf, learner.reciprocal_rank_sum);
+    write_u32(&mut buf, learner.recent_rr.len() as u32);
+    for &rr in &learner.recent_rr {
+        write_f64(&mut buf, rr);
+    }
+
     write_u32(&mut buf, learner.query_doc_stats.len() as u32);
     for (sig, map) in &learner.query_doc_stats {
         write_str(&mut buf, sig);
@@ -92,7 +109,7 @@ pub fn save_state(path: &Path, index: &SearchIndex, learner: &LearningEngine) ->
         write_u32(&mut buf, count);
     }
 
-    // 3. Recent query snapshots (enables CLI click feedback across process invocations)
+    // 3. Recent query snapshots (enables CLI click feedback & click dedup across invocations)
     let skip_n = learner.recent_queries.len().saturating_sub(64);
     let snap_count = learner.recent_queries.len() - skip_n;
     write_u32(&mut buf, snap_count as u32);
@@ -112,25 +129,35 @@ pub fn save_state(path: &Path, index: &SearchIndex, learner: &LearningEngine) ->
                 write_f64(&mut buf, x);
             }
         }
+        write_u32(&mut buf, snap.clicked_docs.len() as u32);
+        for &cid in &snap.clicked_docs {
+            write_u32(&mut buf, cid);
+        }
     }
 
     match &learner.last_query {
-        Some((q, stems, ts)) => {
+        Some(last) => {
             buf.push(1);
-            write_str(&mut buf, q);
-            write_u32(&mut buf, stems.len() as u32);
-            for s in stems {
+            write_u64(&mut buf, last.query_id);
+            write_str(&mut buf, &last.raw_query);
+            write_u32(&mut buf, last.stems.len() as u32);
+            for s in &last.stems {
                 write_str(&mut buf, s);
             }
-            write_u64(&mut buf, *ts);
+            write_u64(&mut buf, last.timestamp);
+            write_u32(&mut buf, last.result_count as u32);
+            buf.push(u8::from(last.had_click));
         }
         None => buf.push(0),
     }
 
-    // Integrity trailer
     let checksum = fnv1a_64(&buf);
     write_u64(&mut buf, checksum);
+    buf
+}
 
+/// Write a serialized buffer atomically via temp file + `sync_all` + rename.
+pub fn write_state_bytes(path: &Path, buf: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create state dir: {e}"))?;
     }
@@ -138,7 +165,7 @@ pub fn save_state(path: &Path, index: &SearchIndex, learner: &LearningEngine) ->
     {
         let mut f = File::create(&tmp_path)
             .map_err(|e| format!("failed to create temp state file {}: {e}", tmp_path.display()))?;
-        f.write_all(&buf)
+        f.write_all(buf)
             .map_err(|e| format!("failed to write state file: {e}"))?;
         f.sync_all()
             .map_err(|e| format!("failed to sync state file: {e}"))?;
@@ -148,8 +175,21 @@ pub fn save_state(path: &Path, index: &SearchIndex, learner: &LearningEngine) ->
     Ok(())
 }
 
-/// Load persisted state and rebuild inverted index + PageRank structures.
+/// Persist both the search index and online learning state atomically.
+pub fn save_state(path: &Path, index: &SearchIndex, learner: &LearningEngine) -> Result<(), String> {
+    let bytes = serialize_state(index, learner);
+    write_state_bytes(path, &bytes)
+}
+
+/// Load persisted state (supports v2 and v3) and rebuild inverted index + PageRank.
 pub fn load_state(path: &Path) -> Result<(SearchIndex, LearningEngine), String> {
+    let meta = fs::metadata(path).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    if meta.len() as usize > MAX_STATE_FILE_BYTES {
+        return Err(format!(
+            "state file exceeds maximum supported size ({MAX_STATE_FILE_BYTES} bytes)"
+        ));
+    }
+
     let mut file =
         File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     let mut bytes = Vec::new();
@@ -172,13 +212,13 @@ pub fn load_state(path: &Path) -> Result<(SearchIndex, LearningEngine), String> 
         return Err("invalid Cairn state magic header".to_string());
     }
     let version = cur.read_u32()?;
-    if version != FORMAT_VERSION {
+    if version != 2 && version != FORMAT_VERSION {
         return Err(format!("unsupported Cairn state version: {version}"));
     }
 
     let mut index = SearchIndex::new();
     index.next_doc_id = cur.read_u32()?;
-    let doc_count = cur.read_u32()? as usize;
+    let doc_count = cur.read_count(MAX_DOCS, "doc_count")?;
     for _ in 0..doc_count {
         let id = cur.read_u32()?;
         let url = cur.read_str()?;
@@ -186,13 +226,13 @@ pub fn load_state(path: &Path) -> Result<(SearchIndex, LearningEngine), String> 
         let description = cur.read_str()?;
         let headings = cur.read_str()?;
         let body = cur.read_str()?;
-        let anchor_n = cur.read_u32()? as usize;
-        let mut incoming_anchors = Vec::with_capacity(anchor_n);
+        let anchor_n = cur.read_count(10_000, "incoming_anchors")?;
+        let mut incoming_anchors = Vec::with_capacity(anchor_n.min(64));
         for _ in 0..anchor_n {
             incoming_anchors.push(cur.read_str()?);
         }
-        let out_n = cur.read_u32()? as usize;
-        let mut outgoing_urls = Vec::with_capacity(out_n);
+        let out_n = cur.read_count(100_000, "outgoing_urls")?;
+        let mut outgoing_urls = Vec::with_capacity(out_n.min(64));
         for _ in 0..out_n {
             outgoing_urls.push(cur.read_str()?);
         }
@@ -200,7 +240,7 @@ pub fn load_state(path: &Path) -> Result<(SearchIndex, LearningEngine), String> 
         let fetched_at = cur.read_u64()?;
         let status = cur.read_u16()?;
         let depth = cur.read_u32()? as usize;
-        let pagerank = cur.read_f64()?;
+        let pagerank = cur.read_finite_f64("pagerank")?;
         let url_depth = cur.read_u32()? as usize;
 
         index.insert_raw_document(Document {
@@ -228,22 +268,31 @@ pub fn load_state(path: &Path) -> Result<(SearchIndex, LearningEngine), String> 
     index.rebuild_all();
 
     let mut learner = LearningEngine::new();
-    for i in 0..NUM_FEATURES {
-        learner.weights[i] = cur.read_f64()?;
+    for w in &mut learner.weights {
+        *w = cur.read_finite_f64("weight")?;
     }
-    learner.learning_rate = cur.read_f64()?;
-    learner.l2_reg = cur.read_f64()?;
+    learner.learning_rate = cur.read_finite_f64("learning_rate")?;
+    learner.l2_reg = cur.read_finite_f64("l2_reg")?;
     learner.next_query_id = cur.read_u64()?;
     learner.total_searches = cur.read_u64()?;
     learner.total_clicks = cur.read_u64()?;
     learner.total_ratings = cur.read_u64()?;
     learner.total_ltr_updates = cur.read_u64()?;
 
-    let qd_n = cur.read_u32()? as usize;
+    if version >= 3 {
+        learner.click_rank_sum = cur.read_u64()?;
+        learner.reciprocal_rank_sum = cur.read_finite_f64("reciprocal_rank_sum")?;
+        let rr_n = cur.read_count(1024, "recent_rr")?;
+        for _ in 0..rr_n {
+            learner.recent_rr.push_back(cur.read_finite_f64("rr")?);
+        }
+    }
+
+    let qd_n = cur.read_count(MAX_LIST_LEN, "query_doc_stats")?;
     for _ in 0..qd_n {
         let sig = cur.read_str()?;
-        let inner_n = cur.read_u32()? as usize;
-        let mut inner = std::collections::HashMap::with_capacity(inner_n);
+        let inner_n = cur.read_count(MAX_DOCS, "query_doc_inner")?;
+        let mut inner = std::collections::HashMap::with_capacity(inner_n.min(64));
         for _ in 0..inner_n {
             let doc_id = cur.read_u32()?;
             let stat = read_stat(&mut cur)?;
@@ -252,27 +301,27 @@ pub fn load_state(path: &Path) -> Result<(SearchIndex, LearningEngine), String> 
         learner.query_doc_stats.insert(sig, inner);
     }
 
-    let dg_n = cur.read_u32()? as usize;
+    let dg_n = cur.read_count(MAX_DOCS, "doc_stats")?;
     for _ in 0..dg_n {
         let doc_id = cur.read_u32()?;
         let stat = read_stat(&mut cur)?;
         learner.doc_stats.insert(doc_id, stat);
     }
 
-    let assoc_n = cur.read_u32()? as usize;
+    let assoc_n = cur.read_count(MAX_LIST_LEN, "term_associations")?;
     for _ in 0..assoc_n {
         let src = cur.read_str()?;
-        let t_n = cur.read_u32()? as usize;
-        let mut targets = std::collections::HashMap::with_capacity(t_n);
+        let t_n = cur.read_count(10_000, "assoc_targets")?;
+        let mut targets = std::collections::HashMap::with_capacity(t_n.min(64));
         for _ in 0..t_n {
             let dst = cur.read_str()?;
-            let w = cur.read_f64()?;
+            let w = cur.read_finite_f64("assoc_weight")?;
             targets.insert(dst, w);
         }
         learner.term_associations.insert(src, targets);
     }
 
-    let ref_n = cur.read_u32()? as usize;
+    let ref_n = cur.read_count(100_000, "reformulations")?;
     for _ in 0..ref_n {
         let from = cur.read_str()?;
         let to = cur.read_str()?;
@@ -281,26 +330,33 @@ pub fn load_state(path: &Path) -> Result<(SearchIndex, LearningEngine), String> 
     }
 
     if cur.pos < cur.data.len() {
-        let snap_n = cur.read_u32()? as usize;
+        let snap_n = cur.read_count(1024, "recent_queries")?;
         for _ in 0..snap_n {
             let query_id = cur.read_u64()?;
             let raw_query = cur.read_str()?;
             let signature = cur.read_str()?;
-            let stems_n = cur.read_u32()? as usize;
+            let stems_n = cur.read_count(256, "snap_stems")?;
             let mut stems = Vec::with_capacity(stems_n);
             for _ in 0..stems_n {
                 stems.push(cur.read_str()?);
             }
             let timestamp = cur.read_u64()?;
-            let disp_n = cur.read_u32()? as usize;
+            let disp_n = cur.read_count(500, "snap_displayed")?;
             let mut displayed = Vec::with_capacity(disp_n);
             for _ in 0..disp_n {
                 let doc_id = cur.read_u32()?;
                 let mut arr = [0.0; NUM_FEATURES];
                 for slot in &mut arr {
-                    *slot = cur.read_f64()?;
+                    *slot = cur.read_finite_f64("feature")?;
                 }
                 displayed.push((doc_id, RankFeatures(arr)));
+            }
+            let mut clicked_docs = HashSet::new();
+            if version >= 3 {
+                let c_n = cur.read_count(500, "clicked_docs")?;
+                for _ in 0..c_n {
+                    clicked_docs.insert(cur.read_u32()?);
+                }
             }
             learner.recent_queries.push_back(QuerySnapshot {
                 query_id,
@@ -309,19 +365,43 @@ pub fn load_state(path: &Path) -> Result<(SearchIndex, LearningEngine), String> 
                 stems,
                 timestamp,
                 displayed,
+                clicked_docs,
             });
         }
         if cur.pos < cur.data.len() {
             let flag = cur.read_bytes(1)?[0];
             if flag == 1 {
-                let q = cur.read_str()?;
-                let stems_n = cur.read_u32()? as usize;
-                let mut stems = Vec::with_capacity(stems_n);
-                for _ in 0..stems_n {
-                    stems.push(cur.read_str()?);
-                }
-                let ts = cur.read_u64()?;
-                learner.last_query = Some((q, stems, ts));
+                let (query_id, raw_query, stems, timestamp, result_count, had_click) =
+                    if version >= 3 {
+                        let qid = cur.read_u64()?;
+                        let q = cur.read_str()?;
+                        let stems_n = cur.read_count(256, "last_stems")?;
+                        let mut stems = Vec::with_capacity(stems_n);
+                        for _ in 0..stems_n {
+                            stems.push(cur.read_str()?);
+                        }
+                        let ts = cur.read_u64()?;
+                        let rc = cur.read_u32()? as usize;
+                        let hc = cur.read_bytes(1)?[0] != 0;
+                        (qid, q, stems, ts, rc, hc)
+                    } else {
+                        let q = cur.read_str()?;
+                        let stems_n = cur.read_count(256, "last_stems")?;
+                        let mut stems = Vec::with_capacity(stems_n);
+                        for _ in 0..stems_n {
+                            stems.push(cur.read_str()?);
+                        }
+                        let ts = cur.read_u64()?;
+                        (0, q, stems, ts, 0, false)
+                    };
+                learner.last_query = Some(LastQueryState {
+                    query_id,
+                    raw_query,
+                    stems,
+                    timestamp,
+                    result_count,
+                    had_click,
+                });
             }
         }
     }
@@ -342,13 +422,13 @@ fn write_stat(buf: &mut Vec<u8>, s: &FeedbackStat) {
 
 fn read_stat(cur: &mut Cursor<'_>) -> Result<FeedbackStat, String> {
     Ok(FeedbackStat {
-        impressions: cur.read_f64()?,
-        clicks: cur.read_f64()?,
-        skips: cur.read_f64()?,
-        dwell_sum_secs: cur.read_f64()?,
-        dwell_count: cur.read_f64()?,
-        positive_votes: cur.read_f64()?,
-        negative_votes: cur.read_f64()?,
+        impressions: cur.read_finite_f64("impressions")?,
+        clicks: cur.read_finite_f64("clicks")?,
+        skips: cur.read_finite_f64("skips")?,
+        dwell_sum_secs: cur.read_finite_f64("dwell_sum_secs")?,
+        dwell_count: cur.read_finite_f64("dwell_count")?,
+        positive_votes: cur.read_finite_f64("positive_votes")?,
+        negative_votes: cur.read_finite_f64("negative_votes")?,
         last_updated: cur.read_u64()?,
     })
 }
@@ -385,12 +465,24 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos + n > self.data.len() {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| "offset overflow in Cairn state file".to_string())?;
+        if end > self.data.len() {
             return Err("unexpected end of Cairn state file".to_string());
         }
-        let slice = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
         Ok(slice)
+    }
+
+    fn read_count(&mut self, max: usize, label: &str) -> Result<usize, String> {
+        let n = self.read_u32()? as usize;
+        if n > max {
+            return Err(format!("state field '{label}' count {n} exceeds limit {max}"));
+        }
+        Ok(n)
     }
 
     fn read_u16(&mut self) -> Result<u16, String> {
@@ -405,12 +497,16 @@ impl<'a> Cursor<'a> {
         Ok(u64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap()))
     }
 
-    fn read_f64(&mut self) -> Result<f64, String> {
-        Ok(f64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap()))
+    fn read_finite_f64(&mut self, label: &str) -> Result<f64, String> {
+        let v = f64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap());
+        if !v.is_finite() {
+            return Err(format!("non-finite float in state field '{label}'"));
+        }
+        Ok(v)
     }
 
     fn read_str(&mut self) -> Result<String, String> {
-        let len = self.read_u32()? as usize;
+        let len = self.read_count(MAX_STR_LEN, "string")?;
         let bytes = self.read_bytes(len)?;
         std::str::from_utf8(bytes)
             .map(|s| s.to_string())

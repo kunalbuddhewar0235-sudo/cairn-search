@@ -12,7 +12,6 @@ use crate::learning::{
     unix_now, FeedbackOutcome, LearningEngine, RankFeatures, FEATURE_NAMES, NUM_FEATURES,
 };
 use crate::storage::{load_state, save_state};
-use crate::text::{query_signature, unique_stems};
 
 /// Single ranked search hit with optional per-feature explanation.
 #[derive(Debug, Clone)]
@@ -132,12 +131,19 @@ impl CairnEngine {
     /// term associations, and exploration bonuses all shape the ranking.
     pub fn search(&mut self, query: &str, limit: usize, adapt: bool) -> SearchResponse {
         let trimmed = query.trim();
-        let sig = query_signature(trimmed);
-        let q_stems = unique_stems(trimmed);
+        let parsed_q = crate::index::ParsedQuery::parse(trimmed);
+        let q_stems = parsed_q.positive_stems.clone();
+        let sig = if q_stems.is_empty() {
+            String::new()
+        } else {
+            let mut sorted = q_stems.clone();
+            sorted.sort();
+            sorted.join(" ")
+        };
         let now = unix_now();
 
-        let expanded_terms = if adapt {
-            self.learner.expanded_terms(trimmed, 5)
+        let expanded_terms = if adapt && !q_stems.is_empty() {
+            self.learner.expanded_terms(&q_stems.join(" "), 5)
         } else {
             Vec::new()
         };
@@ -207,7 +213,7 @@ impl CairnEngine {
             .map(|(_, feat, _, cand)| (cand.doc_id, *feat))
             .collect();
 
-        let query_id = if adapt && !trimmed.is_empty() {
+        let query_id = if adapt && !q_stems.is_empty() {
             self.learner.record_search(trimmed, displayed_for_log)
         } else {
             0
@@ -233,10 +239,15 @@ impl CairnEngine {
             }
         }
 
-        // Spelling suggestions for unknown query words when results are sparse.
+        // Spelling suggestions for unknown positive query words when results are sparse.
         let mut spell_suggestions = Vec::new();
         if hits.len() < 3 {
             for raw_word in trimmed.split_whitespace() {
+                if raw_word.starts_with('-')
+                    || raw_word.to_ascii_lowercase().starts_with("site:")
+                {
+                    continue;
+                }
                 let clean: String = raw_word
                     .chars()
                     .filter(|c| c.is_alphanumeric())
@@ -249,16 +260,29 @@ impl CairnEngine {
 
         let related_queries = self.learner.related_queries(trimmed, 4);
 
+        // Map stems back to most frequent corpus surface words for human-friendly display.
+        let expanded_terms_display: Vec<(String, f64)> = expanded_terms
+            .iter()
+            .map(|(stem, w)| (self.index.display_word(stem), *w))
+            .collect();
+
         SearchResponse {
             query_id,
             query: trimmed.to_string(),
             total_matches,
             hits,
-            expanded_terms,
+            expanded_terms: expanded_terms_display,
             spell_suggestions,
             related_queries,
             adapted: adapt,
         }
+    }
+
+    /// Serialize current state into bytes so callers can flush to disk outside locks.
+    pub fn serialize_snapshot(&self) -> Option<(PathBuf, Vec<u8>)> {
+        self.state_path
+            .as_ref()
+            .map(|p| (p.clone(), crate::storage::serialize_state(&self.index, &self.learner)))
     }
 
     /// Record a click on a document from a recent query, updating LTR weights & associations.
@@ -329,7 +353,7 @@ impl CairnEngine {
         self.index.docs.get(&doc_id)
     }
 
-    /// Build a JSON summary of engine health, learned weights, and top associations.
+    /// Build a JSON summary of engine health, quality metrics, learned weights, and associations.
     pub fn stats_json(&self) -> Json {
         let mut root = Json::object();
         root.insert("documents", Json::Number(self.index.doc_count() as f64));
@@ -339,6 +363,9 @@ impl CairnEngine {
         root.insert("total_clicks", Json::Number(self.learner.total_clicks as f64));
         root.insert("total_ratings", Json::Number(self.learner.total_ratings as f64));
         root.insert("total_ltr_updates", Json::Number(self.learner.total_ltr_updates as f64));
+        root.insert("mean_reciprocal_rank", Json::Number(round4(self.learner.mean_reciprocal_rank())));
+        root.insert("recent_mrr", Json::Number(round4(self.learner.recent_mrr())));
+        root.insert("avg_click_rank", Json::Number(round4(self.learner.avg_click_rank())));
 
         let mut weights = Vec::with_capacity(NUM_FEATURES);
         for i in 0..NUM_FEATURES {
@@ -389,7 +416,7 @@ impl CairnEngine {
             .iter()
             .map(|(k, &v)| (k.clone(), v))
             .collect();
-        refs.sort_by(|a, b| b.1.cmp(&a.1));
+        refs.sort_by_key(|a| std::cmp::Reverse(a.1));
         refs.truncate(10);
         let ref_json: Vec<Json> = refs
             .into_iter()

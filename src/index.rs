@@ -1,5 +1,7 @@
-//! Multi-field inverted index with BM25F scoring, positional phrase/proximity
-//! boosting, anchor-text aggregation, PageRank link authority, and spell correction.
+//! Multi-field inverted index with BM25F scoring, query operators
+//! (`"exact phrase"`, `-exclude`, `site:host`), incremental anchor re-indexing,
+//! positional phrase/proximity boosting, PageRank link authority, surface-word
+//! display mapping, and spell correction.
 
 use std::collections::{HashMap, HashSet};
 
@@ -61,6 +63,99 @@ pub struct CandidateMatch {
     pub expanded_hits: usize,
 }
 
+/// Parsed user search query supporting `"exact phrase"`, `-exclude`, and `site:host`.
+#[derive(Debug, Clone, Default)]
+pub struct ParsedQuery {
+    pub positive_stems: Vec<String>,
+    pub excluded_stems: Vec<String>,
+    pub phrases: Vec<Vec<String>>,
+    pub site_filters: Vec<String>,
+}
+
+impl ParsedQuery {
+    pub fn parse(raw: &str) -> Self {
+        let mut positive_raw = Vec::new();
+        let mut excluded_stems = Vec::new();
+        let mut phrases = Vec::new();
+        let mut site_filters = Vec::new();
+
+        let chars: Vec<char> = raw.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            while i < chars.len() && chars[i].is_whitespace() {
+                i += 1;
+            }
+            if i >= chars.len() {
+                break;
+            }
+            if chars[i] == '"' {
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i] != '"' {
+                    i += 1;
+                }
+                let phrase_text: String = chars[start..i].iter().collect();
+                if i < chars.len() {
+                    i += 1;
+                }
+                let p_stems: Vec<String> = tokenize(&phrase_text)
+                    .into_iter()
+                    .map(|t| t.stem)
+                    .collect();
+                if !p_stems.is_empty() {
+                    for s in &p_stems {
+                        positive_raw.push(s.clone());
+                    }
+                    phrases.push(p_stems);
+                }
+                continue;
+            }
+
+            let start = i;
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            let token: String = chars[start..i].iter().collect();
+            if let Some(site) = token
+                .strip_prefix("site:")
+                .or_else(|| token.strip_prefix("SITE:"))
+            {
+                let host = site.trim().trim_end_matches('/').to_ascii_lowercase();
+                if !host.is_empty() {
+                    site_filters.push(host);
+                }
+            } else if let Some(neg) = token.strip_prefix('-') {
+                if !neg.is_empty() {
+                    for s in unique_stems(neg) {
+                        if !excluded_stems.contains(&s) {
+                            excluded_stems.push(s);
+                        }
+                    }
+                }
+            } else {
+                positive_raw.push(token);
+            }
+        }
+
+        let mut seen = HashSet::new();
+        let mut positive_stems = Vec::new();
+        for piece in positive_raw {
+            for s in unique_stems(&piece) {
+                if seen.insert(s.clone()) && !excluded_stems.contains(&s) {
+                    positive_stems.push(s);
+                }
+            }
+        }
+
+        Self {
+            positive_stems,
+            excluded_stems,
+            phrases,
+            site_filters,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AvgFieldLens {
     pub title: f64,
@@ -76,12 +171,18 @@ pub struct SearchIndex {
     pub next_doc_id: DocId,
     pub docs: HashMap<DocId, Document>,
     pub url_to_id: HashMap<String, DocId>,
-    /// stem -> sorted postings (kept sorted or deduplicated per doc_id)
+    /// stem -> (doc_id -> Posting)
     pub postings: HashMap<String, HashMap<DocId, Posting>>,
     /// raw lowercase token -> corpus document frequency (for spelling suggestions)
     pub vocab: HashMap<String, u32>,
+    /// stem -> (raw token -> count) for human-friendly display of expanded terms
+    pub stem_surfaces: HashMap<String, HashMap<String, u32>>,
     /// doc_id -> list of stems from title & headings (used by query-expansion learning)
     pub doc_key_stems: HashMap<DocId, Vec<String>>,
+    /// doc_id -> set of raw lowercase vocab words indexed from this doc (for incremental removal)
+    doc_raw_terms: HashMap<DocId, Vec<String>>,
+    /// doc_id -> map of (stem -> raw) contributed for display counts
+    doc_stem_surfaces: HashMap<DocId, Vec<(String, String)>>,
     pub avg_lens: AvgFieldLens,
 }
 
@@ -98,10 +199,23 @@ impl SearchIndex {
         self.postings.len()
     }
 
-    /// Insert or update a crawled page in the index.
+    /// Return the most common original surface form for a normalized stem.
+    pub fn display_word(&self, stem: &str) -> String {
+        self.stem_surfaces
+            .get(stem)
+            .and_then(|counts| {
+                counts
+                    .iter()
+                    .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.len().cmp(&a.0.len())))
+                    .map(|(w, _)| w.clone())
+            })
+            .unwrap_or_else(|| stem.to_string())
+    }
+
+    /// Insert or update a crawled page in the index incrementally.
     pub fn upsert_page(&mut self, page: &CrawledPage) -> DocId {
         let doc_id = if let Some(&existing) = self.url_to_id.get(&page.url) {
-            self.remove_doc_postings(existing);
+            self.remove_doc_index_entries(existing);
             existing
         } else {
             let id = self.next_doc_id;
@@ -156,34 +270,40 @@ impl SearchIndex {
         }
         self.url_to_id.insert(doc.url.clone(), id);
         self.docs.insert(id, doc);
-        self.index_document_fields(id);
     }
 
-    /// Attach anchor texts discovered during crawling and recompute PageRank + field stats.
+    /// Incrementally attach anchor texts (re-indexing only documents whose anchors changed)
+    /// and recompute average field lengths + PageRank.
     pub fn finalize_graph(&mut self, extra_anchors: &[(String, String)]) {
-        // Clear previously aggregated incoming anchors so repeated calls remain idempotent.
-        for doc in self.docs.values_mut() {
-            doc.incoming_anchors.clear();
-        }
+        let mut grouped: HashMap<DocId, Vec<String>> = HashMap::new();
         for (target_url, anchor_text) in extra_anchors {
             if anchor_text.trim().is_empty() {
                 continue;
             }
             if let Some(&target_id) = self.url_to_id.get(target_url) {
-                if let Some(doc) = self.docs.get_mut(&target_id) {
-                    if doc.incoming_anchors.len() < 64 {
-                        doc.incoming_anchors.push(anchor_text.clone());
-                    }
+                let list = grouped.entry(target_id).or_default();
+                if list.len() < 64 && !list.iter().any(|a| a == anchor_text) {
+                    list.push(anchor_text.clone());
                 }
             }
         }
 
-        // Re-index all fields cleanly so anchor postings and vocab counts stay exact.
-        let ids: Vec<DocId> = self.docs.keys().copied().collect();
-        self.postings.clear();
-        self.vocab.clear();
-        self.doc_key_stems.clear();
-        for id in ids {
+        let mut dirty_ids = Vec::new();
+        let all_ids: Vec<DocId> = self.docs.keys().copied().collect();
+        for id in all_ids {
+            let new_anchors = grouped.remove(&id).unwrap_or_default();
+            if let Some(doc) = self.docs.get_mut(&id) {
+                if doc.incoming_anchors != new_anchors {
+                    doc.incoming_anchors = new_anchors;
+                    dirty_ids.push(id);
+                } else if !self.doc_key_stems.contains_key(&id) {
+                    dirty_ids.push(id);
+                }
+            }
+        }
+
+        for id in dirty_ids {
+            self.remove_doc_index_entries(id);
             self.index_document_fields(id);
         }
 
@@ -191,12 +311,15 @@ impl SearchIndex {
         self.compute_pagerank(40, 0.85, 1e-6);
     }
 
-    /// Recompute postings and stats after loading raw documents from disk.
+    /// Recompute postings and stats cleanly after loading raw documents from disk.
     pub fn rebuild_all(&mut self) {
         let ids: Vec<DocId> = self.docs.keys().copied().collect();
         self.postings.clear();
         self.vocab.clear();
+        self.stem_surfaces.clear();
         self.doc_key_stems.clear();
+        self.doc_raw_terms.clear();
+        self.doc_stem_surfaces.clear();
         self.url_to_id.clear();
         for id in ids {
             if let Some(doc) = self.docs.get(&id) {
@@ -208,12 +331,40 @@ impl SearchIndex {
         self.compute_pagerank(40, 0.85, 1e-6);
     }
 
-    fn remove_doc_postings(&mut self, doc_id: DocId) {
+    fn remove_doc_index_entries(&mut self, doc_id: DocId) {
+        if let Some(raw_terms) = self.doc_raw_terms.remove(&doc_id) {
+            for raw in raw_terms {
+                if let Some(cnt) = self.vocab.get_mut(&raw) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        self.vocab.remove(&raw);
+                    }
+                }
+            }
+        }
+        if let Some(pairs) = self.doc_stem_surfaces.remove(&doc_id) {
+            for (stem, raw) in pairs {
+                if let Some(map) = self.stem_surfaces.get_mut(&stem) {
+                    if let Some(cnt) = map.get_mut(&raw) {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            map.remove(&raw);
+                        }
+                    }
+                    if map.is_empty() {
+                        self.stem_surfaces.remove(&stem);
+                    }
+                }
+            }
+        }
+        if let Some(stems) = self.doc_key_stems.remove(&doc_id) {
+            // Also clean postings across any stem referencing this doc_id.
+            let _ = stems;
+        }
         self.postings.retain(|_, map| {
             map.remove(&doc_id);
             !map.is_empty()
         });
-        self.doc_key_stems.remove(&doc_id);
     }
 
     fn index_document_fields(&mut self, doc_id: DocId) {
@@ -229,8 +380,15 @@ impl SearchIndex {
         let body_toks = tokenize(&doc.body);
 
         let mut seen_raw = HashSet::new();
+        let mut seen_surface: Vec<(String, String)> = Vec::new();
         let mut key_stems_seen = HashSet::new();
         let mut key_stems = Vec::new();
+
+        let mut record_surface = |stem: &str, raw: &str| {
+            if seen_raw.insert(raw.to_string()) {
+                seen_surface.push((stem.to_string(), raw.to_string()));
+            }
+        };
 
         let mut add_posting = |stem: &str, doc_id: DocId, f: &dyn Fn(&mut Posting)| {
             let entry = self
@@ -246,7 +404,7 @@ impl SearchIndex {
         };
 
         for tok in &title_toks {
-            seen_raw.insert(tok.raw.clone());
+            record_surface(&tok.stem, &tok.raw);
             if key_stems_seen.insert(tok.stem.clone()) {
                 key_stems.push(tok.stem.clone());
             }
@@ -259,7 +417,7 @@ impl SearchIndex {
             });
         }
         for tok in &heading_toks {
-            seen_raw.insert(tok.raw.clone());
+            record_surface(&tok.stem, &tok.raw);
             if key_stems_seen.insert(tok.stem.clone()) {
                 key_stems.push(tok.stem.clone());
             }
@@ -268,19 +426,19 @@ impl SearchIndex {
             });
         }
         for tok in &anchor_toks {
-            seen_raw.insert(tok.raw.clone());
+            record_surface(&tok.stem, &tok.raw);
             add_posting(&tok.stem, doc_id, &|p| {
                 p.tf_anchor = p.tf_anchor.saturating_add(1);
             });
         }
         for tok in &url_toks {
-            seen_raw.insert(tok.raw.clone());
+            record_surface(&tok.stem, &tok.raw);
             add_posting(&tok.stem, doc_id, &|p| {
                 p.tf_url = p.tf_url.saturating_add(1);
             });
         }
         for tok in &body_toks {
-            seen_raw.insert(tok.raw.clone());
+            record_surface(&tok.stem, &tok.raw);
             let pos = tok.position.min(u16::MAX as usize) as u16;
             add_posting(&tok.stem, doc_id, &|p| {
                 p.tf_body = p.tf_body.saturating_add(1);
@@ -290,9 +448,21 @@ impl SearchIndex {
             });
         }
 
-        for raw in seen_raw {
-            *self.vocab.entry(raw).or_insert(0) += 1;
+        let raw_list: Vec<String> = seen_raw.into_iter().collect();
+        for raw in &raw_list {
+            *self.vocab.entry(raw.clone()).or_insert(0) += 1;
         }
+        for (stem, raw) in &seen_surface {
+            *self
+                .stem_surfaces
+                .entry(stem.clone())
+                .or_default()
+                .entry(raw.clone())
+                .or_insert(0) += 1;
+        }
+        self.doc_raw_terms.insert(doc_id, raw_list);
+        self.doc_stem_surfaces.insert(doc_id, seen_surface);
+
         key_stems.truncate(24);
         self.doc_key_stems.insert(doc_id, key_stems);
 
@@ -346,14 +516,12 @@ impl SearchIndex {
             if let Some(doc) = self.docs.get(&id) {
                 let mut seen_targets = HashSet::new();
                 for target_url in &doc.outgoing_urls {
-                    if let Some(&target_id) = self.url_to_id.get(target_url) {
-                        if target_id != id {
-                            if let Some(&t_idx) = id_to_idx.get(&target_id) {
-                                if seen_targets.insert(t_idx) {
-                                    outgoing[idx].push(t_idx);
-                                }
-                            }
-                        }
+                    if let Some(&target_id) = self.url_to_id.get(target_url)
+                        && target_id != id
+                        && let Some(&t_idx) = id_to_idx.get(&target_id)
+                        && seen_targets.insert(t_idx)
+                    {
+                        outgoing[idx].push(t_idx);
                     }
                 }
             }
@@ -394,7 +562,6 @@ impl SearchIndex {
             }
         }
 
-        // Normalize average PageRank around 1.0 for human-friendly display.
         for (idx, &id) in ids.iter().enumerate() {
             if let Some(doc) = self.docs.get_mut(&id) {
                 doc.pagerank = rank[idx] * n as f64;
@@ -402,15 +569,26 @@ impl SearchIndex {
         }
     }
 
-    /// Retrieve candidate documents matching query stems (plus optional learned expansions).
+    /// Retrieve candidate documents matching query terms, honoring `"phrases"`,
+    /// `-exclusions`, `site:` filters, and learned expansion terms.
     pub fn retrieve_candidates(
         &self,
         query: &str,
         expanded_stems: &[(String, f64)],
     ) -> Vec<CandidateMatch> {
-        let q_stems = unique_stems(query);
-        if q_stems.is_empty() || self.docs.is_empty() {
+        let parsed = ParsedQuery::parse(query);
+        if parsed.positive_stems.is_empty() || self.docs.is_empty() {
             return Vec::new();
+        }
+
+        // Precompute excluded document IDs.
+        let mut excluded_docs = HashSet::new();
+        for neg in &parsed.excluded_stems {
+            if let Some(doc_map) = self.postings.get(neg) {
+                for &doc_id in doc_map.keys() {
+                    excluded_docs.insert(doc_id);
+                }
+            }
         }
 
         let n_docs = self.docs.len() as f64;
@@ -441,8 +619,7 @@ impl SearchIndex {
 
         let mut accs: HashMap<DocId, Acc> = HashMap::new();
 
-        // Direct query terms
-        for stem in &q_stems {
+        for stem in &parsed.positive_stems {
             let Some(doc_map) = self.postings.get(stem) else {
                 continue;
             };
@@ -450,10 +627,25 @@ impl SearchIndex {
             let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.05);
 
             for (&doc_id, posting) in doc_map {
+                if excluded_docs.contains(&doc_id) {
+                    continue;
+                }
                 let Some(doc) = self.docs.get(&doc_id) else {
                     continue;
                 };
-                let pseudo_tf = bm25f_pseudo_tf(posting, doc, &self.avg_lens, w_title, w_headings, w_anchor, w_url, w_body);
+                if !matches_site_filters(&doc.url, &parsed.site_filters) {
+                    continue;
+                }
+                let pseudo_tf = bm25f_pseudo_tf(
+                    posting,
+                    doc,
+                    &self.avg_lens,
+                    w_title,
+                    w_headings,
+                    w_anchor,
+                    w_url,
+                    w_body,
+                );
                 let term_score = idf * ((pseudo_tf * (k1 + 1.0)) / (pseudo_tf + k1));
 
                 let acc = accs.entry(doc_id).or_default();
@@ -474,10 +666,24 @@ impl SearchIndex {
             }
         }
 
-        // Learned query-expansion terms (soft boost, capped below primary terms)
-        let q_set: HashSet<&str> = q_stems.iter().map(|s| s.as_str()).collect();
+        // Enforce exact phrase constraints if user used quotes.
+        if !parsed.phrases.is_empty() {
+            accs.retain(|&doc_id, _| {
+                parsed
+                    .phrases
+                    .iter()
+                    .all(|phrase| self.doc_contains_phrase(doc_id, phrase))
+            });
+        }
+
+        // Soft learned query-expansion terms (only boost eligible candidates).
+        let q_set: HashSet<&str> = parsed.positive_stems.iter().map(|s| s.as_str()).collect();
+        let neg_set: HashSet<&str> = parsed.excluded_stems.iter().map(|s| s.as_str()).collect();
         for (exp_stem, weight) in expanded_stems {
-            if q_set.contains(exp_stem.as_str()) || *weight <= 0.01 {
+            if q_set.contains(exp_stem.as_str())
+                || neg_set.contains(exp_stem.as_str())
+                || *weight <= 0.01
+            {
                 continue;
             }
             let Some(doc_map) = self.postings.get(exp_stem) else {
@@ -485,13 +691,31 @@ impl SearchIndex {
             };
             let df = doc_map.len() as f64;
             let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.05);
-            let boost = (*weight).clamp(0.0, 0.45);
+            let boost = (*weight).clamp(0.0, 0.25);
 
             for (&doc_id, posting) in doc_map {
+                if excluded_docs.contains(&doc_id) {
+                    continue;
+                }
+                if !parsed.phrases.is_empty() && !accs.contains_key(&doc_id) {
+                    continue;
+                }
                 let Some(doc) = self.docs.get(&doc_id) else {
                     continue;
                 };
-                let pseudo_tf = bm25f_pseudo_tf(posting, doc, &self.avg_lens, w_title, w_headings, w_anchor, w_url, w_body);
+                if !matches_site_filters(&doc.url, &parsed.site_filters) {
+                    continue;
+                }
+                let pseudo_tf = bm25f_pseudo_tf(
+                    posting,
+                    doc,
+                    &self.avg_lens,
+                    w_title,
+                    w_headings,
+                    w_anchor,
+                    w_url,
+                    w_body,
+                );
                 let term_score = boost * idf * ((pseudo_tf * (k1 + 1.0)) / (pseudo_tf + k1));
                 let acc = accs.entry(doc_id).or_default();
                 acc.bm25f += term_score;
@@ -499,7 +723,7 @@ impl SearchIndex {
             }
         }
 
-        let q_len = q_stems.len() as f64;
+        let q_len = parsed.positive_stems.len() as f64;
         let mut results = Vec::with_capacity(accs.len());
         for (doc_id, acc) in accs {
             let Some(doc) = self.docs.get(&doc_id) else {
@@ -507,13 +731,13 @@ impl SearchIndex {
             };
             let prox_title = proximity_score(&acc.title_pos_sets);
             let prox_body = proximity_score(&acc.body_pos_sets);
-            let phrase_proximity = (prox_title * 1.2 + prox_body * 0.7).min(1.5);
+            let phrase_bonus = if !parsed.phrases.is_empty() { 0.45 } else { 0.0 };
+            let phrase_proximity = (prox_title * 1.2 + prox_body * 0.7 + phrase_bonus).min(1.5);
             let title_coverage = acc.title_hits as f64 / q_len;
             let anchor_match = acc.anchor_hits as f64 / q_len;
-            let pagerank_norm = (doc.pagerank.max(0.0).ln_1p() / max_pr.ln_1p().max(1e-6)).clamp(0.0, 1.0);
+            let pagerank_norm =
+                (doc.pagerank.max(0.0).ln_1p() / max_pr.ln_1p().max(1e-6)).clamp(0.0, 1.0);
             let url_depth_score = 1.0 / (1.0 + doc.url_depth as f64 * 0.35);
-
-            // Normalize BM25F smoothly into roughly [0, 1.5] so LTR weights remain well-scaled.
             let bm25f_norm = acc.bm25f / (acc.bm25f + 2.8);
 
             results.push(CandidateMatch {
@@ -529,6 +753,57 @@ impl SearchIndex {
             });
         }
         results
+    }
+
+    fn doc_contains_phrase(&self, doc_id: DocId, phrase: &[String]) -> bool {
+        if phrase.is_empty() {
+            return true;
+        }
+        if phrase.len() == 1 {
+            return self
+                .postings
+                .get(&phrase[0])
+                .is_some_and(|m| m.contains_key(&doc_id));
+        }
+        let check_field = |in_title: bool| -> bool {
+            let Some(first_map) = self.postings.get(&phrase[0]) else {
+                return false;
+            };
+            let Some(first_post) = first_map.get(&doc_id) else {
+                return false;
+            };
+            let starts = if in_title {
+                &first_post.title_positions
+            } else {
+                &first_post.body_positions
+            };
+            for &start_pos in starts {
+                let mut ok = true;
+                for (offset, stem) in phrase.iter().enumerate().skip(1) {
+                    let expected = start_pos.saturating_add(offset as u16);
+                    let found = self
+                        .postings
+                        .get(stem)
+                        .and_then(|m| m.get(&doc_id))
+                        .is_some_and(|p| {
+                            if in_title {
+                                p.title_positions.contains(&expected)
+                            } else {
+                                p.body_positions.contains(&expected)
+                            }
+                        });
+                    if !found {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return true;
+                }
+            }
+            false
+        };
+        check_field(true) || check_field(false)
     }
 
     /// Suggest a spelling correction from the crawled corpus vocabulary.
@@ -568,6 +843,19 @@ impl SearchIndex {
     }
 }
 
+fn matches_site_filters(url: &str, filters: &[String]) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    let Ok(parsed) = ParsedUrl::parse(url) else {
+        return false;
+    };
+    let host = parsed.host.trim_end_matches('.');
+    filters
+        .iter()
+        .any(|f| host == f || host.ends_with(&format!(".{f}")))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bm25f_pseudo_tf(
     p: &Posting,
@@ -593,7 +881,6 @@ fn bm25f_pseudo_tf(
         + w_body * norm(p.tf_body as f64, doc.body_len as f64, avg.body, 0.75)
 }
 
-/// Score closeness and ordering across positional lists for distinct query terms.
 fn proximity_score(pos_sets: &[Vec<u16>]) -> f64 {
     if pos_sets.len() < 2 {
         return 0.0;
@@ -687,5 +974,35 @@ mod tests {
         let top = idx.top_pagerank(3);
         assert_eq!(top[0].url, "http://local/hub");
         assert!(top[0].pagerank > top[1].pagerank);
+    }
+
+    #[test]
+    fn supports_phrase_exclude_and_site_operators() {
+        let mut idx = SearchIndex::new();
+        idx.upsert_page(&make_page(
+            "http://docs.example/a",
+            "Rust Web",
+            "Building a safe rust crawler in pure standard library.",
+            vec![],
+        ));
+        idx.upsert_page(&make_page(
+            "http://blog.other/b",
+            "Rust Guide",
+            "Crawler patterns for rust systems.",
+            vec![],
+        ));
+        idx.finalize_graph(&[]);
+
+        let phrase = idx.retrieve_candidates("\"rust crawler\"", &[]);
+        assert_eq!(phrase.len(), 1);
+        assert_eq!(idx.docs[&phrase[0].doc_id].url, "http://docs.example/a");
+
+        let excluded = idx.retrieve_candidates("rust -safe", &[]);
+        assert_eq!(excluded.len(), 1);
+        assert_eq!(idx.docs[&excluded[0].doc_id].url, "http://blog.other/b");
+
+        let site = idx.retrieve_candidates("rust site:docs.example", &[]);
+        assert_eq!(site.len(), 1);
+        assert_eq!(idx.docs[&site[0].doc_id].url, "http://docs.example/a");
     }
 }

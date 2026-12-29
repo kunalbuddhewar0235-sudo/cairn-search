@@ -214,17 +214,180 @@ fn http_json_api_search_click_and_stats_roundtrip() {
     );
     let stats_json = Json::parse(&stats_body).expect("valid stats JSON");
     assert_eq!(stats_json.get("total_clicks").unwrap().as_u64(), Some(1));
+    assert!(stats_json.get("mean_reciprocal_rank").unwrap().as_f64().unwrap() > 0.0);
+
+    // Duplicate click on same (query_id, doc_id) is deduplicated.
+    let dup_body = send_raw_http(port, &click_req);
+    let dup_json = Json::parse(&dup_body).expect("valid dup click JSON");
+    assert_eq!(dup_json.get("deduplicated").unwrap().as_bool(), Some(true));
 
     shutdown.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
 
+#[test]
+fn api_rejects_invalid_dwell_max_pages_wrong_methods_and_decodes_chunked_post() {
+    let engine = Arc::new(Mutex::new(crawl_demo_engine()));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind api listener");
+    let port = listener.local_addr().unwrap().port();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&shutdown);
+    let srv_engine = Arc::clone(&engine);
+
+    let handle = thread::spawn(move || {
+        let _ = server::serve_on_listener(listener, srv_engine, Some(flag));
+    });
+
+    let (status_405, hdr_405, _) = send_raw_http_full(
+        port,
+        "POST /api/stats HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status_405, 405);
+    assert!(hdr_405.contains("Allow: GET, OPTIONS"));
+
+    let search_body = send_raw_http(
+        port,
+        "GET /api/search?q=rust+ranking&limit=5 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    let qid = Json::parse(&search_body)
+        .unwrap()
+        .get("query_id")
+        .unwrap()
+        .as_u64()
+        .unwrap();
+
+    // Reject 1e999 overflow and negative dwell_secs.
+    for payload in [
+        format!(r#"{{"query_id":{qid},"rank":1,"dwell_secs":1e999}}"#),
+        format!(r#"{{"query_id":{qid},"rank":1,"dwell_secs":-10}}"#),
+    ] {
+        let req = format!(
+            "POST /api/feedback/click HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let (code, _, _) = send_raw_http_full(port, &req);
+        assert_eq!(code, 400, "expected 400 for payload {payload}");
+    }
+
+    // Reject max_pages: 0.
+    let mp0 = r#"{"seeds":["http://127.0.0.1:1"],"max_pages":0}"#;
+    let mp_req = format!(
+        "POST /api/crawl HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{mp0}",
+        mp0.len()
+    );
+    let (mp_code, _, _) = send_raw_http_full(port, &mp_req);
+    assert_eq!(mp_code, 400);
+
+    // Chunked POST body decodes properly.
+    let json_payload = format!(r#"{{"query_id":{qid},"rank":1,"dwell_secs":12}}"#);
+    let chunked_req = format!(
+        "POST /api/feedback/click HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{json_payload}\r\n0\r\n\r\n",
+        json_payload.len()
+    );
+    let (chunk_code, _, chunk_body) = send_raw_http_full(port, &chunked_req);
+    assert_eq!(chunk_code, 200);
+    assert_eq!(Json::parse(&chunk_body).unwrap().get("ok").unwrap().as_bool(), Some(true));
+
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn api_enforces_bearer_token_and_ssrf_guard() {
+    let engine = Arc::new(Mutex::new(CairnEngine::new(None)));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let port = listener.local_addr().unwrap().port();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&shutdown);
+    let srv_engine = Arc::clone(&engine);
+    let cfg = server::ServerConfig {
+        block_private_ips: true,
+        cors_origin: String::new(),
+        api_token: Some("secret-token".to_string()),
+    };
+
+    let handle = thread::spawn(move || {
+        let _ = server::serve_with_config(listener, srv_engine, Some(flag), cfg);
+    });
+
+    let body = r#"{"seeds":["http://127.0.0.1:80"],"max_pages":2}"#;
+    let unauth_req = format!(
+        "POST /api/crawl HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (code_401, _, _) = send_raw_http_full(port, &unauth_req);
+    assert_eq!(code_401, 401);
+
+    let auth_req = format!(
+        "POST /api/crawl HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (code_200, _, resp_body) = send_raw_http_full(port, &auth_req);
+    assert_eq!(code_200, 200);
+    let parsed = Json::parse(&resp_body).unwrap();
+    assert_eq!(parsed.get("pages_indexed").unwrap().as_u64(), Some(0));
+    let errs = parsed.get("errors").unwrap().as_array().unwrap();
+    assert!(
+        errs.iter()
+            .any(|e| e.as_str().is_some_and(|s| s.contains("private/local"))),
+        "expected SSRF private-IP block error, got {errs:?}"
+    );
+
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn redirect_loop_terminates_cleanly() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loop server");
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    listener.set_nonblocking(true).unwrap();
+
+    let handle = thread::spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let target = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/a");
+                let loc = if target == "/a" { "/b" } else { "/a" };
+                let resp = format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+
+    let url = cairn_search::url::ParsedUrl::parse(&format!("http://127.0.0.1:{port}/a")).unwrap();
+    let err = cairn_search::http_client::fetch(&url, &cairn_search::http_client::HttpConfig::default())
+        .expect_err("redirect loop should fail");
+    assert!(err.contains("redirect loop"), "unexpected error: {err}");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
 fn send_raw_http(port: u16, request: &str) -> String {
+    send_raw_http_full(port, request).2
+}
+
+fn send_raw_http_full(port: u16, request: &str) -> (u16, String, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to api server");
     stream.write_all(request.as_bytes()).unwrap();
     let mut raw = String::new();
     stream.read_to_string(&mut raw).unwrap();
-    raw.split_once("\r\n\r\n")
-        .map(|(_, body)| body.to_string())
-        .unwrap_or(raw)
+    let (headers, body) = raw
+        .split_once("\r\n\r\n")
+        .map(|(h, b)| (h.to_string(), b.to_string()))
+        .unwrap_or((String::new(), raw));
+    let status = headers
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, headers, body)
 }

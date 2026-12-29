@@ -193,10 +193,13 @@ fn write_escaped_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
+const MAX_JSON_DEPTH: usize = 64;
+
 struct Parser<'a> {
     input: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -205,6 +208,7 @@ impl<'a> Parser<'a> {
             input,
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -255,6 +259,12 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     return Ok(out);
                 }
+                0x00..=0x1F => {
+                    return Err(format!(
+                        "unescaped control character 0x{b:02x} in JSON string at byte {}",
+                        self.pos
+                    ));
+                }
                 b'\\' => {
                     self.pos += 1;
                     let esc = self
@@ -276,10 +286,15 @@ impl<'a> Parser<'a> {
                                 if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
                                     self.pos += 2;
                                     let low = self.parse_hex4()?;
-                                    let combined = 0x10000
-                                        + (((code - 0xD800) as u32) << 10)
-                                        + ((low - 0xDC00) as u32);
-                                    char::from_u32(combined).unwrap_or(char::REPLACEMENT_CHARACTER)
+                                    if (0xDC00..=0xDFFF).contains(&low) {
+                                        let combined = 0x10000
+                                            + (((code - 0xD800) as u32) << 10)
+                                            + ((low - 0xDC00) as u32);
+                                        char::from_u32(combined)
+                                            .unwrap_or(char::REPLACEMENT_CHARACTER)
+                                    } else {
+                                        char::REPLACEMENT_CHARACTER
+                                    }
                                 } else {
                                     char::REPLACEMENT_CHARACTER
                                 }
@@ -319,13 +334,28 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.pos += 1;
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(format!("leading zero in JSON number at byte {start}"));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("invalid JSON number at byte {start}")),
         }
         if self.peek() == Some(b'.') {
             self.pos += 1;
+            let frac_start = self.pos;
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(format!("missing fraction digits in JSON number at byte {start}"));
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
@@ -333,23 +363,40 @@ impl<'a> Parser<'a> {
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
+            let exp_start = self.pos;
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(format!("missing exponent digits in JSON number at byte {start}"));
             }
         }
         let slice = &self.input[start..self.pos];
         let val = slice
             .parse::<f64>()
             .map_err(|_| format!("invalid JSON number: {slice}"))?;
+        if !val.is_finite() {
+            return Err(format!("non-finite JSON number out of range: {slice}"));
+        }
         Ok(Json::Number(val))
     }
 
+    fn enter_nested(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting exceeded max depth ({MAX_JSON_DEPTH})"));
+        }
+        Ok(())
+    }
+
     fn parse_array(&mut self) -> Result<Json, String> {
+        self.enter_nested()?;
         self.pos += 1;
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Json::Array(items));
         }
         loop {
@@ -359,6 +406,7 @@ impl<'a> Parser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Json::Array(items));
                 }
                 _ => return Err(format!("expected ',' or ']' at byte {}", self.pos)),
@@ -367,11 +415,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<Json, String> {
+        self.enter_nested()?;
         self.pos += 1;
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Json::Object(map));
         }
         loop {
@@ -392,6 +442,7 @@ impl<'a> Parser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Json::Object(map));
                 }
                 _ => return Err(format!("expected ',' or '}}' at byte {}", self.pos)),
@@ -413,5 +464,17 @@ mod tests {
         assert_eq!(parsed.get("ok").unwrap().as_bool(), Some(true));
         let reparsed = Json::parse(&parsed.to_json_string()).unwrap();
         assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn rejects_invalid_numbers_and_deep_nesting() {
+        assert!(Json::parse(r#"{"x":1e999}"#).is_err());
+        assert!(Json::parse(r#"{"x":-1e999}"#).is_err());
+        assert!(Json::parse(r#"{"x":01}"#).is_err());
+        assert!(Json::parse(r#"{"x":1.}"#).is_err());
+        assert!(Json::parse(r#"{"x":1e+}"#).is_err());
+        assert!(Json::parse("\"\x07\"").is_err());
+        let deep = format!("{}{}", "[".repeat(80), "]".repeat(80));
+        assert!(Json::parse(&deep).is_err());
     }
 }

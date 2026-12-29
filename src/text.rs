@@ -192,7 +192,7 @@ pub fn stem_word(word: &str) -> String {
 
     // Step 2: Verb/participle endings
     if s.len() > 6 && s.ends_with("ations") {
-        let n = s.len() - 5;
+        let n = s.len() - 6;
         s.truncate(n);
         s.push('e');
     } else if s.len() > 5 && s.ends_with("ation") {

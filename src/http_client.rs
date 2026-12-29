@@ -3,15 +3,20 @@
 //! Zero external crates are used. Plain `http://` uses `TcpStream` directly.
 //! Because Rust's standard library does not include TLS, `https://` requests
 //! optionally delegate *only* the encrypted byte pipe to the system `openssl s_client`
-//! binary (with strict certificate verification enabled via `-verify_return_error`),
-//! while all HTTP/1.1 framing, chunked decoding, headers, and redirects stay 100% pure Rust.
+//! binary (with strict certificate verification enabled via `-verify_return_error` and
+//! full deadline timeout enforcement), while all HTTP/1.1 framing, chunked decoding,
+//! headers, and redirects stay 100% pure Rust.
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::url::ParsedUrl;
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 /// HTTP client configuration.
 #[derive(Debug, Clone)]
@@ -21,6 +26,9 @@ pub struct HttpConfig {
     pub max_body_bytes: usize,
     pub max_redirects: usize,
     pub enable_openssl_tls: bool,
+    /// When true, refuse connections to loopback, private, link-local, or unspecified IPs
+    /// (prevents SSRF when exposing `/api/crawl` beyond localhost).
+    pub block_private_ips: bool,
 }
 
 impl Default for HttpConfig {
@@ -31,6 +39,7 @@ impl Default for HttpConfig {
             max_body_bytes: 2 * 1024 * 1024,
             max_redirects: 5,
             enable_openssl_tls: true,
+            block_private_ips: false,
         }
     }
 }
@@ -60,10 +69,60 @@ impl HttpResponse {
     }
 }
 
-/// Perform an HTTP/HTTPS GET request, following standard redirects.
+/// Return true if `ip` is loopback, RFC 1918 private, link-local, multicast, or unspecified.
+pub fn is_private_or_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                // Carrier-grade NAT 100.64.0.0/10
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local fc00::/7
+                || (seg0 & 0xfe00) == 0xfc00
+                // Link-local fe80::/10
+                || (seg0 & 0xffc0) == 0xfe80
+                // IPv4-mapped IPv6 addresses
+                || v6.to_ipv4_mapped().is_some_and(|v4| is_private_or_local_ip(IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// Perform an HTTP/HTTPS GET request, following standard redirects safely.
 pub fn fetch(url: &ParsedUrl, config: &HttpConfig) -> Result<HttpResponse, String> {
     let mut current = url.clone();
+    let mut visited_hops = HashSet::new();
+    visited_hops.insert(current.canonical());
+
     for _hop in 0..=config.max_redirects {
+        // Resolve and validate socket address once per hop (prevents DNS-rebinding bypasses
+        // when `block_private_ips` is enabled).
+        let host_unbracketed = current.host.trim_start_matches('[').trim_end_matches(']');
+        let addrs: Vec<_> = (host_unbracketed, current.port)
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS resolution failed for {}: {e}", current.host))?
+            .collect();
+        let addr = addrs
+            .into_iter()
+            .find(|a| !config.block_private_ips || !is_private_or_local_ip(a.ip()))
+            .ok_or_else(|| {
+                if config.block_private_ips {
+                    format!("refusing to connect to private/local host {}", current.origin())
+                } else {
+                    format!("no socket address found for {}", current.host)
+                }
+            })?;
+
         let request = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: text/html,text/plain;q=0.9,*/*;q=0.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
             current.request_target(),
@@ -75,20 +134,28 @@ pub fn fetch(url: &ParsedUrl, config: &HttpConfig) -> Result<HttpResponse, Strin
             if !config.enable_openssl_tls {
                 return Err("HTTPS requested but OpenSSL TLS bridge is disabled".to_string());
             }
-            send_https_via_openssl(&current, request.as_bytes(), config)?
+            send_https_via_openssl(&current, addr.ip(), request.as_bytes(), config)?
         } else {
-            send_http_tcp(&current, request.as_bytes(), config)?
+            send_http_tcp(&current, addr, request.as_bytes(), config)?
         };
 
         let (status, headers, body) = parse_http_response(&raw, config.max_body_bytes)?;
 
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            if let Some(loc) = find_header(&headers, "location") {
-                if let Some(next) = current.resolve(loc) {
-                    current = next;
-                    continue;
-                }
+        if matches!(status, 301 | 302 | 303 | 307 | 308)
+            && let Some(loc) = find_header(&headers, "location")
+            && let Some(next) = current.resolve(loc)
+        {
+            if current.scheme == "https" && next.scheme == "http" {
+                return Err(format!(
+                    "refusing insecure HTTPS->HTTP redirect downgrade to {}",
+                    next.origin()
+                ));
             }
+            if !visited_hops.insert(next.canonical()) {
+                return Err(format!("redirect loop detected at {}", next.canonical()));
+            }
+            current = next;
+            continue;
         }
 
         let content_type = find_header(&headers, "content-type")
@@ -106,14 +173,12 @@ pub fn fetch(url: &ParsedUrl, config: &HttpConfig) -> Result<HttpResponse, Strin
     Err(format!("exceeded max redirects ({})", config.max_redirects))
 }
 
-fn send_http_tcp(url: &ParsedUrl, request: &[u8], config: &HttpConfig) -> Result<Vec<u8>, String> {
-    let host_unbracketed = url.host.trim_start_matches('[').trim_end_matches(']');
-    let addr = (host_unbracketed, url.port)
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for {}: {e}", url.host))?
-        .next()
-        .ok_or_else(|| format!("no socket address found for {}", url.host))?;
-
+fn send_http_tcp(
+    url: &ParsedUrl,
+    addr: std::net::SocketAddr,
+    request: &[u8],
+    config: &HttpConfig,
+) -> Result<Vec<u8>, String> {
     let mut stream = TcpStream::connect_timeout(&addr, config.timeout)
         .map_err(|e| format!("connect failed for {}: {e}", url.origin()))?;
     let _ = stream.set_read_timeout(Some(config.timeout));
@@ -126,24 +191,29 @@ fn send_http_tcp(url: &ParsedUrl, request: &[u8], config: &HttpConfig) -> Result
         .flush()
         .map_err(|e| format!("flush failed for {}: {e}", url.origin()))?;
 
-    read_capped(&mut stream, config.max_body_bytes + 64 * 1024)
+    read_capped(&mut stream, config.max_body_bytes + MAX_HEADER_BYTES)
 }
 
 fn send_https_via_openssl(
     url: &ParsedUrl,
+    resolved_ip: IpAddr,
     request: &[u8],
     config: &HttpConfig,
 ) -> Result<Vec<u8>, String> {
-    let target = format!("{}:{}", url.host, url.port);
+    let ip_connect = match resolved_ip {
+        IpAddr::V4(v4) => format!("{v4}:{}", url.port),
+        IpAddr::V6(v6) => format!("[{v6}]:{}", url.port),
+    };
+    let sni_host = url.host.trim_start_matches('[').trim_end_matches(']');
     let mut child = Command::new("openssl")
         .args([
             "s_client",
             "-quiet",
             "-verify_return_error",
             "-connect",
-            &target,
+            &ip_connect,
             "-servername",
-            url.host.trim_start_matches('[').trim_end_matches(']'),
+            sni_host,
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -151,30 +221,80 @@ fn send_https_via_openssl(
         .spawn()
         .map_err(|e| format!("HTTPS requires system openssl binary (failed to spawn): {e}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(request)
-            .map_err(|e| format!("TLS write failed for {}: {e}", url.origin()))?;
-        let _ = stdin.flush();
-    }
+    let req_bytes = request.to_vec();
+    let max_total = config.max_body_bytes + MAX_HEADER_BYTES;
 
-    let mut buf = Vec::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        buf = read_capped(&mut stdout, config.max_body_bytes + 64 * 1024)?;
-    }
+    let stdin_handle = child.stdin.take().map(|mut stdin| {
+        thread::spawn(move || {
+            let _ = stdin.write_all(&req_bytes);
+            let _ = stdin.flush();
+        })
+    });
 
-    let status = child
-        .wait()
-        .map_err(|e| format!("openssl wait failed: {e}"))?;
-    if buf.is_empty() && !status.success() {
-        let mut stderr_buf = String::new();
-        if let Some(mut stderr) = child.stderr.take() {
-            let _ = stderr.read_to_string(&mut stderr_buf);
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|mut stdout| thread::spawn(move || read_capped(&mut stdout, max_total)));
+
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let n = stderr.read(&mut buf).unwrap_or(0);
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        })
+    });
+
+    // Enforce hard deadline timeout via non-blocking try_wait polling.
+    let deadline = Instant::now() + config.timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("openssl wait failed: {e}"));
+            }
         }
+    };
+
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
+    let buf_res = match stdout_handle {
+        Some(h) => h
+            .join()
+            .unwrap_or_else(|_| Err("TLS reader thread panicked".to_string())),
+        None => Ok(Vec::new()),
+    };
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if timed_out {
+        return Err(format!(
+            "TLS request timed out after {} ms for {}",
+            config.timeout.as_millis(),
+            url.origin()
+        ));
+    }
+
+    let buf = buf_res?;
+    let succeeded = status.is_some_and(|s| s.success());
+    if buf.is_empty() && !succeeded {
         return Err(format!(
             "TLS connection failed for {}: {}",
             url.origin(),
-            stderr_buf.trim()
+            stderr_text.trim()
         ));
     }
     Ok(buf)
@@ -213,13 +333,19 @@ fn read_capped<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>, Str
     Ok(out)
 }
 
+/// Parsed HTTP status code, header pairs, and decoded body bytes.
+pub type ParsedHttpResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
 /// Parse HTTP/1.x status line, headers, and body (handles `Transfer-Encoding: chunked`).
 pub fn parse_http_response(
     raw: &[u8],
     max_body_bytes: usize,
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+) -> Result<ParsedHttpResponse, String> {
     let (header_end, sep_len) = find_header_end(raw)
         .ok_or_else(|| "malformed HTTP response: missing header terminator".to_string())?;
+    if header_end > MAX_HEADER_BYTES {
+        return Err("HTTP response headers exceeded maximum allowed size".to_string());
+    }
     let header_str = std::str::from_utf8(&raw[..header_end])
         .map_err(|_| "malformed HTTP response: invalid UTF-8 headers".to_string())?;
 
@@ -248,7 +374,9 @@ pub fn parse_http_response(
 
     let mut body = if is_chunked {
         decode_chunked(body_raw, max_body_bytes)?
-    } else if let Some(cl) = find_header(&headers, "content-length").and_then(|v| v.parse::<usize>().ok()) {
+    } else if let Some(cl) =
+        find_header(&headers, "content-length").and_then(|v| v.parse::<usize>().ok())
+    {
         let take = cl.min(body_raw.len()).min(max_body_bytes);
         body_raw[..take].to_vec()
     } else {
@@ -295,14 +423,14 @@ pub fn decode_chunked(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String>
         if chunk_len == 0 {
             break;
         }
-        let end = (pos + chunk_len).min(input.len());
+        let end = pos.saturating_add(chunk_len).min(input.len());
         let remaining = max_bytes.saturating_sub(out.len());
         let take = (end - pos).min(remaining);
         out.extend_from_slice(&input[pos..pos + take]);
         if out.len() >= max_bytes {
             break;
         }
-        pos = (pos + chunk_len + 2).min(input.len());
+        pos = pos.saturating_add(chunk_len).saturating_add(2).min(input.len());
     }
     Ok(out)
 }
@@ -310,6 +438,7 @@ pub fn decode_chunked(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn parses_chunked_response() {
@@ -318,5 +447,14 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(find_header(&headers, "content-type"), Some("text/html"));
         assert_eq!(String::from_utf8(body).unwrap(), "Hello World!");
+    }
+
+    #[test]
+    fn private_ip_detection_blocks_ssrf_ranges() {
+        assert!(is_private_or_local_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(is_private_or_local_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
+        assert!(is_private_or_local_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
+        assert!(is_private_or_local_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert!(!is_private_or_local_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
     }
 }

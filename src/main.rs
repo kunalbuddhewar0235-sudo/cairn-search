@@ -129,6 +129,12 @@ fn cmd_crawl(state_path: PathBuf, args: &[String]) -> Result<(), String> {
     if seeds.is_empty() {
         return Err("provide at least one seed URL to crawl".to_string());
     }
+    if cfg.max_pages == 0 {
+        return Err("--max-pages must be >= 1".to_string());
+    }
+    if cfg.threads == 0 {
+        return Err("--threads must be >= 1".to_string());
+    }
 
     let mut engine = CairnEngine::open(&state_path)?;
     let report = engine.crawl(&seeds, &cfg);
@@ -214,6 +220,9 @@ fn cmd_click(state_path: PathBuf, args: &[String]) -> Result<(), String> {
                 dwell = raw
                     .parse::<f64>()
                     .map_err(|_| format!("invalid dwell seconds '{raw}'"))?;
+                if !dwell.is_finite() || dwell < 0.0 {
+                    return Err("--dwell must be a finite non-negative number".to_string());
+                }
                 i += 2;
             }
             "--rank" => {
@@ -231,10 +240,17 @@ fn cmd_click(state_path: PathBuf, args: &[String]) -> Result<(), String> {
         engine.record_click(query_id, target as u32, dwell)?
     };
     engine.save()?;
-    println!(
-        "Recorded click on doc #{} (query #{}): {} pairwise LTR update(s), {} term edge(s) updated, smoothed CTR = {:.3}",
-        out.doc_id, out.query_id, out.pair_updates, out.associations_updated, out.new_query_doc_ctr
-    );
+    if out.deduplicated {
+        println!(
+            "Click on doc #{} (query #{}) was already recorded (deduplicated), smoothed CTR = {:.3}",
+            out.doc_id, out.query_id, out.new_query_doc_ctr
+        );
+    } else {
+        println!(
+            "Recorded click on doc #{} (query #{}): {} pairwise LTR update(s), {} term edge(s) updated, smoothed CTR = {:.3}",
+            out.doc_id, out.query_id, out.pair_updates, out.associations_updated, out.new_query_doc_ctr
+        );
+    }
     Ok(())
 }
 
@@ -627,6 +643,12 @@ fn print_stats(engine: &CairnEngine) {
         engine.learner.total_ratings,
         engine.learner.total_ltr_updates
     );
+    println!(
+        "Quality: MRR={:.3} | recent MRR={:.3} | avg click rank={:.2}",
+        engine.learner.mean_reciprocal_rank(),
+        engine.learner.recent_mrr(),
+        engine.learner.avg_click_rank()
+    );
     println!("\nLearned Ranking Weights (initial -> current [delta]):");
     for i in 0..FEATURE_NAMES.len() {
         let init = engine.learner.initial_weights[i];
@@ -643,7 +665,7 @@ fn print_stats(engine: &CairnEngine) {
     if !assocs.is_empty() {
         println!("\nTop Learned Term Associations:");
         for (src, dst, w) in assocs {
-            println!("  {src} -> {dst} ({w:.2})");
+            println!("  {} -> {} ({w:.2})", engine.index.display_word(&src), engine.index.display_word(&dst));
         }
     }
     let top_pr = engine.index.top_pagerank(5);

@@ -1,5 +1,5 @@
 //! Concurrent polite web crawler with adaptive priority frontier,
-//! robots.txt compliance, per-host throttling, and SimHash deduplication.
+//! robots.txt compliance, per-host throttling, and 7-band LSH SimHash deduplication.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -12,6 +12,9 @@ use crate::http_client::{fetch, HttpConfig};
 use crate::robots::RobotsPolicy;
 use crate::text::{hamming_distance, simhash64};
 use crate::url::ParsedUrl;
+
+const SIMHASH_DUP_THRESHOLD: u32 = 6;
+const LSH_BANDS: usize = 7; // 7 * 9 = 63 bits => exact recall for Hamming distance <= 6.
 
 /// Crawl job parameters.
 #[derive(Debug, Clone)]
@@ -66,6 +69,58 @@ pub struct CrawlReport {
     pub errors: Vec<String>,
 }
 
+/// Exact banded LSH index guaranteeing recall for 64-bit SimHash Hamming distance <= 6.
+#[derive(Debug, Clone)]
+struct SimHashLsh {
+    hashes: Vec<u64>,
+    bands: [HashMap<u16, Vec<usize>>; LSH_BANDS],
+}
+
+impl Default for SimHashLsh {
+    fn default() -> Self {
+        Self {
+            hashes: Vec::new(),
+            bands: std::array::from_fn(|_| HashMap::new()),
+        }
+    }
+}
+
+impl SimHashLsh {
+    fn band_key(hash: u64, band: usize) -> u16 {
+        ((hash >> (band * 9)) & 0x1ff) as u16
+    }
+
+    fn contains_near_dup(&self, hash: u64, threshold: u32) -> bool {
+        if hash == 0 {
+            return false;
+        }
+        let mut checked = HashSet::new();
+        for band in 0..LSH_BANDS {
+            let key = Self::band_key(hash, band);
+            if let Some(indices) = self.bands[band].get(&key) {
+                for &idx in indices {
+                    if checked.insert(idx) && hamming_distance(self.hashes[idx], hash) <= threshold {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn insert(&mut self, hash: u64) {
+        if hash == 0 {
+            return;
+        }
+        let idx = self.hashes.len();
+        self.hashes.push(hash);
+        for (band, bucket_map) in self.bands.iter_mut().enumerate() {
+            let key = Self::band_key(hash, band);
+            bucket_map.entry(key).or_default().push(idx);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct FrontierEntry {
     url: ParsedUrl,
@@ -115,7 +170,7 @@ struct SharedState {
     indexed_urls: HashSet<String>,
     in_flight: usize,
     fetched_count: usize,
-    simhashes: Vec<u64>,
+    simhashes: SimHashLsh,
     robots_cache: HashMap<String, RobotsPolicy>,
     last_host_hit: HashMap<String, Instant>,
     pages: Vec<CrawledPage>,
@@ -135,6 +190,18 @@ pub fn crawl(
     url_priorities: &HashMap<String, f64>,
 ) -> CrawlReport {
     let start = Instant::now();
+    if config.max_pages == 0 || seeds.is_empty() {
+        return CrawlReport {
+            pages: Vec::new(),
+            pages_indexed: 0,
+            pages_failed: 0,
+            robots_blocked: 0,
+            duplicates_skipped: 0,
+            elapsed_ms: 0,
+            errors: Vec::new(),
+        };
+    }
+
     let mut allowed_hosts = HashSet::new();
     let mut initial = SharedState {
         frontier: BinaryHeap::new(),
@@ -142,7 +209,7 @@ pub fn crawl(
         indexed_urls: HashSet::new(),
         in_flight: 0,
         fetched_count: 0,
-        simhashes: Vec::new(),
+        simhashes: SimHashLsh::default(),
         robots_cache: HashMap::new(),
         last_host_hit: HashMap::new(),
         pages: Vec::new(),
@@ -171,7 +238,7 @@ pub fn crawl(
         }
     }
 
-    let worker_count = config.threads.max(1).min(16);
+    let worker_count = config.threads.clamp(1, 16);
     let pair = Arc::new((Mutex::new(initial), Condvar::new()));
     let allowed_hosts = Arc::new(allowed_hosts);
     let cfg = Arc::new(config.clone());
@@ -194,7 +261,6 @@ pub fn crawl(
                     }
                     if let Some(next) = state.frontier.pop() {
                         if state.fetched_count + state.in_flight >= cfg.max_pages {
-                            // Wait for in-flight requests in case any fail and free budget.
                             state.frontier.push(next);
                             if state.in_flight == 0 {
                                 return;
@@ -222,19 +288,17 @@ pub fn crawl(
 
             match result {
                 UrlOutcome::Indexed(page) => {
-                    // Skip if a redirect resolved to a URL we already indexed.
                     if !state.indexed_urls.insert(page.url.clone()) {
                         state.duplicates_skipped += 1;
                     } else {
                         state.seen.insert(page.url.clone());
-                        // Near-duplicate check via SimHash-64
-                        let is_dup = state.simhashes.iter().any(|&h| {
-                            page.content_hash != 0 && hamming_distance(h, page.content_hash) <= 6
-                        });
-                        if is_dup {
+                        if state
+                            .simhashes
+                            .contains_near_dup(page.content_hash, SIMHASH_DUP_THRESHOLD)
+                        {
                             state.duplicates_skipped += 1;
                         } else {
-                            state.simhashes.push(page.content_hash);
+                            state.simhashes.insert(page.content_hash);
                             if entry.depth < cfg.max_depth {
                                 for link in &page.links {
                                     if link.nofollow {
@@ -244,7 +308,8 @@ pub fn crawl(
                                         continue;
                                     };
                                     if cfg.same_domain
-                                        && !allowed_hosts.contains(target.host.trim_end_matches('.'))
+                                        && !allowed_hosts
+                                            .contains(target.host.trim_end_matches('.'))
                                     {
                                         continue;
                                     }
@@ -318,7 +383,6 @@ fn process_url(
     let origin = entry.url.origin();
     let host_key = entry.url.host_key();
 
-    // Load and cache robots.txt if enabled.
     let robots_delay = if cfg.respect_robots {
         let cached = {
             let (lock, _) = &**pair;
@@ -349,7 +413,6 @@ fn process_url(
         None
     };
 
-    // Per-host politeness sleep.
     let effective_delay = robots_delay
         .map(|d| d.max(cfg.politeness_delay))
         .unwrap_or(cfg.politeness_delay);
@@ -396,6 +459,7 @@ fn process_url(
             headings: String::new(),
             body: raw_text,
             links: Vec::new(),
+            canonical_url: None,
             noindex: false,
             nofollow: false,
         }
@@ -411,6 +475,9 @@ fn process_url(
         extracted.links
     };
 
+    let canonical_url = extracted
+        .canonical_url
+        .unwrap_or_else(|| resp.final_url.canonical());
     let content_hash = simhash64(&format!("{} {}", extracted.title, extracted.body));
     let fetched_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -418,7 +485,7 @@ fn process_url(
         .unwrap_or(0);
 
     UrlOutcome::Indexed(CrawledPage {
-        url: resp.final_url.canonical(),
+        url: canonical_url,
         title: if extracted.title.is_empty() {
             resp.final_url.canonical()
         } else {
@@ -446,4 +513,23 @@ fn looks_like_binary(path: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lsh_matches_within_hamming_threshold() {
+        let mut lsh = SimHashLsh::default();
+        let base: u64 = 0x1234_5678_9abc_def0;
+        lsh.insert(base);
+        // Flip 6 spread-out bits across different 9-bit bands.
+        let near = base ^ (1 << 0) ^ (1 << 9) ^ (1 << 18) ^ (1 << 27) ^ (1 << 36) ^ (1 << 45);
+        assert_eq!(hamming_distance(base, near), 6);
+        assert!(lsh.contains_near_dup(near, SIMHASH_DUP_THRESHOLD));
+
+        let far = !base;
+        assert!(!lsh.contains_near_dup(far, SIMHASH_DUP_THRESHOLD));
+    }
 }

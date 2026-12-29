@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::index::DocId;
+use crate::recurrent::ElasticRecurrentRanker;
 use crate::text::{levenshtein, query_signature, unique_stems};
 
 pub const NUM_FEATURES: usize = 12;
@@ -209,6 +210,8 @@ pub struct LearningEngine {
     pub recent_queries: VecDeque<QuerySnapshot>,
     /// Last query seen for session reformulation detection
     pub last_query: Option<LastQueryState>,
+    /// Dory-2.0-inspired shared-weight Elastic Latent Recurrent Ranker (`k ∈ {1..=4}`).
+    pub recurrent: ElasticRecurrentRanker,
 }
 
 impl Default for LearningEngine {
@@ -238,11 +241,14 @@ impl LearningEngine {
             reformulations: HashMap::new(),
             recent_queries: VecDeque::new(),
             last_query: None,
+            recurrent: ElasticRecurrentRanker::new(),
         }
     }
 
     pub fn reset(&mut self) {
+        let keep_k = self.recurrent.loop_count;
         *self = Self::new();
+        self.recurrent.set_loops(keep_k);
     }
 
     /// Lifetime Mean Reciprocal Rank across recorded clicks (`[0, 1]`, higher is better).
@@ -797,6 +803,8 @@ impl LearningEngine {
                 _ => self.weights[i].clamp(-1.5, 5.5),
             };
         }
+        self.recurrent
+            .train_pair(&winner.0, &loser.0, eff_lr * scale * 0.5, self.l2_reg);
         self.total_ltr_updates = self.total_ltr_updates.saturating_add(1);
     }
 

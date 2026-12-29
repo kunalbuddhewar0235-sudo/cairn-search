@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::crawler::{self, CrawlConfig, CrawlReport};
+use crate::crawler::{self, CrawlConfig, CrawlReport, CrawledPage};
 use crate::html::build_snippet;
 use crate::index::{CandidateMatch, DocId, Document, ParsedQuery, SearchIndex};
 use crate::instant::{compute_instant_answer, InstantAnswer};
@@ -13,7 +13,10 @@ use crate::json::Json;
 use crate::learning::{
     unix_now, FeedbackOutcome, LearningEngine, RankFeatures, FEATURE_NAMES, NUM_FEATURES,
 };
+use crate::live::{live_keyword_search, LiveSearchResult};
+use crate::safety::inspect_url_safety;
 use crate::storage::{load_state, save_state};
+use crate::text::fnv1a_64;
 use crate::wal::{append_wal, clear_wal, read_wal, wal_size_bytes, WalOp};
 
 const MAX_RETRIEVAL_CACHE: usize = 256;
@@ -28,6 +31,8 @@ pub struct SearchHit {
     pub title: String,
     pub snippet: String,
     pub score: f64,
+    pub recurrent_delta: f64,
+    pub learned: bool,
     pub pagerank: f64,
     pub features: RankFeatures,
     pub contributions: [f64; NUM_FEATURES],
@@ -47,6 +52,7 @@ pub struct SearchResponse {
     pub spell_suggestions: Vec<(String, String)>,
     pub related_queries: Vec<String>,
     pub instant_answer: Option<InstantAnswer>,
+    pub recurrent_loops: u8,
     pub adapted: bool,
 }
 
@@ -252,7 +258,8 @@ impl CairnEngine {
             self.learner.initial_weights
         };
 
-        let mut scored: Vec<(f64, RankFeatures, [f64; NUM_FEATURES], CandidateMatch)> =
+        let loops = self.learner.recurrent.loop_count;
+        let mut scored: Vec<(f64, f64, RankFeatures, [f64; NUM_FEATURES], CandidateMatch)> =
             Vec::with_capacity(candidates.len());
 
         for cand in candidates {
@@ -296,7 +303,51 @@ impl CairnEngine {
                 contributions[i] = c;
                 total_score += c;
             }
-            scored.push((total_score, features, contributions, cand));
+            let rec_delta = if adapt {
+                self.learner.recurrent.forward(&features.0, loops).0
+            } else {
+                0.0
+            };
+            total_score += rec_delta;
+            scored.push((total_score, rec_delta, features, contributions, cand));
+        }
+
+        // Elastic latent refinement pass (`k >= 2`): re-inject top concept stems from pass-1
+        // leaders back into remaining candidates so semantically related pages surface cleanly.
+        if adapt && loops >= 2 && scored.len() > 2 {
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut concept_counts: HashMap<&str, usize> = HashMap::new();
+            for item in scored.iter().take(3) {
+                if let Some(ks) = self.index.doc_key_stems.get(&item.4.doc_id) {
+                    for s in ks.iter().take(8) {
+                        if !q_stems.contains(s) {
+                            *concept_counts.entry(s.as_str()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            let centroid: Vec<&str> = concept_counts
+                .into_iter()
+                .filter(|(_, c)| *c >= 2)
+                .map(|(s, _)| s)
+                .take(4)
+                .collect();
+            if !centroid.is_empty() {
+                let loop_gain = 0.04 * (loops.saturating_sub(1) as f64);
+                for item in &mut scored {
+                    if let Some(ks) = self.index.doc_key_stems.get(&item.4.doc_id) {
+                        let overlap = centroid
+                            .iter()
+                            .filter(|c| ks.iter().any(|s| s.as_str() == **c))
+                            .count();
+                        if overlap > 0 {
+                            let boost = loop_gain * (overlap as f64 / centroid.len() as f64);
+                            item.0 += boost;
+                            item.1 += boost;
+                        }
+                    }
+                }
+            }
         }
 
         // Fast Top-K partial selection when total matches exceeds requested limit.
@@ -309,7 +360,7 @@ impl CairnEngine {
 
         let displayed_for_log: Vec<(DocId, RankFeatures)> = scored
             .iter()
-            .map(|(_, feat, _, cand)| (cand.doc_id, *feat))
+            .map(|(_, _, feat, _, cand)| (cand.doc_id, *feat))
             .collect();
 
         let query_id = if adapt && !q_stems.is_empty() {
@@ -319,8 +370,15 @@ impl CairnEngine {
         };
 
         let mut hits = Vec::with_capacity(scored.len());
-        for (idx, (score, features, contributions, cand)) in scored.into_iter().enumerate() {
+        for (idx, (score, recurrent_delta, features, contributions, cand)) in
+            scored.into_iter().enumerate()
+        {
             if let Some(doc) = self.index.docs.get(&cand.doc_id) {
+                let learned = self
+                    .learner
+                    .doc_stats
+                    .get(&cand.doc_id)
+                    .is_some_and(|st| st.clicks > 0.01 || st.positive_votes > 0.01);
                 hits.push(SearchHit {
                     rank: idx + 1,
                     doc_id: cand.doc_id,
@@ -328,6 +386,8 @@ impl CairnEngine {
                     title: doc.title.clone(),
                     snippet: build_snippet(&doc.body, &doc.description, trimmed, 190),
                     score,
+                    recurrent_delta,
+                    learned,
                     pagerank: doc.pagerank,
                     features,
                     contributions,
@@ -373,6 +433,7 @@ impl CairnEngine {
             spell_suggestions,
             related_queries,
             instant_answer,
+            recurrent_loops: loops,
             adapted: adapt,
         }
     }
@@ -540,6 +601,75 @@ impl CairnEngine {
         }
     }
 
+    pub fn recurrent_loops(&self) -> u8 {
+        self.learner.recurrent.loop_count
+    }
+
+    pub fn set_recurrent_loops(&mut self, k: u8) {
+        self.learner.recurrent.set_loops(k);
+        self.retrieval_cache.clear();
+    }
+
+    /// Ingest live web keyword search hits into the local BM25F + PageRank index so Cairn
+    /// can answer any fresh query immediately and keep learning from user clicks offline.
+    pub fn ingest_live_results(&mut self, results: &[LiveSearchResult]) -> usize {
+        if results.is_empty() {
+            return 0;
+        }
+        let mut added = 0usize;
+        let now = unix_now();
+        for item in results {
+            if !inspect_url_safety(&item.url).safe_to_open {
+                continue;
+            }
+            if let Some(&existing_id) = self.index.url_to_id.get(&item.url)
+                && self
+                    .index
+                    .docs
+                    .get(&existing_id)
+                    .is_some_and(|d| d.body.len() >= 350)
+            {
+                continue;
+            }
+            let body = if item.snippet.is_empty() {
+                item.title.clone()
+            } else {
+                format!("{}. {}", item.title, item.snippet)
+            };
+            let page = CrawledPage {
+                url: item.url.clone(),
+                title: item.title.clone(),
+                description: item.snippet.clone(),
+                headings: item.title.clone(),
+                content_hash: fnv1a_64(body.as_bytes()),
+                body,
+                links: Vec::new(),
+                fetched_at: now,
+                status: 200,
+                depth: 1,
+                etag: None,
+                last_modified: None,
+            };
+            self.index.upsert_page(&page);
+            added += 1;
+        }
+        if added > 0 {
+            self.index.finalize_graph(&[]);
+            self.retrieval_cache.clear();
+        }
+        added
+    }
+
+    /// Query live public web search sources, ingest hits into Cairn's local index, and save.
+    pub fn live_search_and_learn(&mut self, query: &str, limit: usize) -> usize {
+        let hits = live_keyword_search(query, limit);
+        let added = self.ingest_live_results(&hits);
+        if added > 0 {
+            let _ = self.save();
+        }
+        added
+    }
+
     pub fn document(&self, doc_id: DocId) -> Option<&Document> {
         self.index.docs.get(&doc_id)
     }
@@ -552,6 +682,8 @@ impl CairnEngine {
         root.insert("vocabulary_size", Json::Number(self.index.vocab.len() as f64));
         root.insert("wal_bytes", Json::Number(self.wal_bytes() as f64));
         root.insert("tls_backend", Json::String(tls_backend_name().to_string()));
+        root.insert("recurrent_loops", Json::Number(self.learner.recurrent.loop_count as f64));
+        root.insert("recurrent_updates", Json::Number(self.learner.recurrent.updates as f64));
         root.insert("total_searches", Json::Number(self.learner.total_searches as f64));
         root.insert("total_clicks", Json::Number(self.learner.total_clicks as f64));
         root.insert("total_ratings", Json::Number(self.learner.total_ratings as f64));
@@ -630,6 +762,7 @@ impl CairnEngine {
         root.insert("query_id", Json::Number(resp.query_id as f64));
         root.insert("query", Json::String(resp.query.clone()));
         root.insert("adapted", Json::Bool(resp.adapted));
+        root.insert("recurrent_loops", Json::Number(resp.recurrent_loops as f64));
         root.insert("total_matches", Json::Number(resp.total_matches as f64));
 
         if let Some(ans) = &resp.instant_answer {
@@ -682,6 +815,8 @@ impl CairnEngine {
                 o.insert("title", Json::String(h.title.clone()));
                 o.insert("snippet", Json::String(h.snippet.clone()));
                 o.insert("score", Json::Number(round4(h.score)));
+                o.insert("recurrent_delta", Json::Number(round4(h.recurrent_delta)));
+                o.insert("learned", Json::Bool(h.learned));
                 o.insert("pagerank", Json::Number(round4(h.pagerank)));
                 o.insert("query_doc_ctr", Json::Number(round4(h.query_doc_ctr)));
                 o.insert("matched_terms", Json::Number(h.matched_terms as f64));

@@ -13,7 +13,7 @@ use crate::learning::{
 use crate::text::fnv1a_64;
 
 const MAGIC: &[u8; 6] = b"CAIRN1";
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 
 const MAX_DOCS: usize = 5_000_000;
 const MAX_LIST_LEN: usize = 2_000_000;
@@ -152,6 +152,12 @@ pub fn serialize_state(index: &SearchIndex, learner: &LearningEngine) -> Vec<u8>
         }
         None => buf.push(0),
     }
+
+    // 4. Dory-2.0-inspired Elastic Latent Recurrent Ranker weights (v5)
+    let mut rec_bytes = Vec::with_capacity(crate::recurrent::ElasticRecurrentRanker::byte_len());
+    learner.recurrent.write_to_bytes(&mut rec_bytes);
+    write_u32(&mut buf, rec_bytes.len() as u32);
+    buf.extend_from_slice(&rec_bytes);
 
     let checksum = fnv1a_64(&buf);
     write_u64(&mut buf, checksum);
@@ -411,6 +417,18 @@ pub fn load_state(path: &Path) -> Result<(SearchIndex, LearningEngine), String> 
                     result_count,
                     had_click,
                 });
+            }
+        }
+    }
+
+    if version >= 5 && cur.pos + 4 <= cur.data.len() {
+        let rec_len = cur.read_u32()? as usize;
+        if rec_len == crate::recurrent::ElasticRecurrentRanker::byte_len()
+            && cur.pos + rec_len <= cur.data.len()
+        {
+            let slice = cur.read_bytes(rec_len)?;
+            if let Ok(rec) = crate::recurrent::ElasticRecurrentRanker::read_from_bytes(slice) {
+                learner.recurrent = rec;
             }
         }
     }

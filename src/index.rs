@@ -385,12 +385,15 @@ impl SearchIndex {
             .copied()
             .filter(|id| !self.doc_key_stems.contains_key(id))
             .collect();
+        if dirty_ids.is_empty() {
+            return;
+        }
         for id in dirty_ids {
             self.remove_doc_index_entries(id);
             self.index_document_fields(id);
         }
         self.compute_avg_lens();
-        self.compute_pagerank(40, 0.85, 1e-6);
+        self.compute_pagerank(12, 0.85, 1e-4);
     }
 
     pub fn rebuild_all(&mut self) {

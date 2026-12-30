@@ -1,8 +1,8 @@
 [package]
 name = "cairn-search"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
-description = "A fast, self-improving web search engine written in 100% safe Rust (beta toolchain) with Dory-2.0-inspired Elastic Latent Recurrent Ranking (full BPTT), live keyword web auto-indexing, optional PQ rustls TLS, UpsertDoc WAL + compaction, XML sitemaps, BK-tree spellcheck, instant answers, and safety guards"
+description = "A fast, self-improving web search engine written in 100% safe Rust (beta toolchain) with Dory-2.0-inspired Elastic Latent Recurrent Ranking (full BPTT), fast concurrent live keyword web auto-indexing, optional PQ rustls TLS, UpsertDoc WAL + compaction, XML sitemaps, BK-tree spellcheck, instant answers, and safety guards"
 license = "MIT OR Apache-2.0"
 keywords = ["search-engine", "crawler", "bm25", "learning-to-rank", "rust"]
 categories = ["command-line-utilities", "web-programming", "text-processing"]

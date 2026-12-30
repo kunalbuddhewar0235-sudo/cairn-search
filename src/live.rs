@@ -23,8 +23,9 @@ use crate::json::Json;
 use crate::safety::inspect_url_safety;
 use crate::url::{percent_decode, ParsedUrl};
 
-const LIVE_TOTAL_DEADLINE: Duration = Duration::from_millis(5500);
-const LIVE_PROVIDER_TIMEOUT: Duration = Duration::from_secs(4);
+const LIVE_TOTAL_DEADLINE: Duration = Duration::from_millis(3200);
+const LIVE_PROVIDER_TIMEOUT: Duration = Duration::from_millis(2500);
+const LIVE_GRACE_WINDOW: Duration = Duration::from_millis(350);
 
 /// Single live web search result ready for display and automatic local indexing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,8 +36,9 @@ pub struct LiveSearchResult {
     pub source: &'static str,
 }
 
-/// Query public web search sources concurrently under a single shared deadline (`5.5 s`),
-/// merging unique safe hits in provider-priority order.
+/// Query public web search sources concurrently under a tight shared deadline (`3.2 s`),
+/// returning early once useful hits arrive (`~0.3-0.6 s` typical) and merging unique safe hits
+/// in provider-priority order.
 pub fn live_keyword_search(query: &str, limit: usize) -> Vec<LiveSearchResult> {
     let trimmed = query.trim();
     if trimmed.is_empty() || limit == 0 {
@@ -44,7 +46,8 @@ pub fn live_keyword_search(query: &str, limit: usize) -> Vec<LiveSearchResult> {
     }
     let encoded = percent_encode_component(trimmed);
     let web_cfg = HttpConfig {
-        user_agent: "Mozilla/5.0".to_string(),
+        user_agent: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36"
+            .to_string(),
         timeout: LIVE_PROVIDER_TIMEOUT,
         max_body_bytes: 1_500_000,
         max_redirects: 4,
@@ -52,7 +55,7 @@ pub fn live_keyword_search(query: &str, limit: usize) -> Vec<LiveSearchResult> {
         block_private_ips: true,
     };
     let wiki_cfg = HttpConfig {
-        user_agent: "CairnSearch/0.3 (+https://github.com/kunalbuddhewar0235-sudo/cairn-search)"
+        user_agent: "CairnSearch/0.5 (+https://github.com/kunalbuddhewar0235-sudo/cairn-search)"
             .to_string(),
         ..web_cfg.clone()
     };
@@ -127,27 +130,30 @@ pub fn live_keyword_search(query: &str, limit: usize) -> Vec<LiveSearchResult> {
     drop(tx);
 
     let deadline = Instant::now() + LIVE_TOTAL_DEADLINE;
+    let mut grace_deadline: Option<Instant> = None;
     let mut buckets: Vec<Vec<LiveSearchResult>> = vec![Vec::new(); total_jobs];
     let mut received = 0usize;
-    let mut primary_ready = false;
+    let mut total_hits_seen = 0usize;
 
     while received < total_jobs {
         let now = Instant::now();
-        if now >= deadline {
+        let active_deadline = grace_deadline.map_or(deadline, |g| g.min(deadline));
+        if now >= active_deadline {
             break;
         }
-        let mut wait = deadline.saturating_duration_since(now);
-        // Once primary web hits arrive, allow a short grace window for companion APIs then return fast.
-        if primary_ready {
-            wait = wait.min(Duration::from_millis(250));
-        }
+        let wait = active_deadline.saturating_duration_since(now);
         match rx.recv_timeout(wait) {
             Ok((prio, items)) => {
+                let count = items.len();
                 if let Some(slot) = buckets.get_mut(prio as usize) {
-                    if prio == 0 && items.len() >= 4 {
-                        primary_ready = true;
-                    }
+                    total_hits_seen += count;
                     *slot = items;
+                }
+                // Return quickly once primary web hits arrive OR enough fallback hits are ready.
+                if grace_deadline.is_none()
+                    && ((prio == 0 && count >= 1) || total_hits_seen >= 3)
+                {
+                    grace_deadline = Some(Instant::now() + LIVE_GRACE_WINDOW);
                 }
                 received += 1;
             }

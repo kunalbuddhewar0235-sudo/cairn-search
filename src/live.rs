@@ -1,18 +1,17 @@
-//! Zero-API-key live keyword web search & auto-indexing bridge.
+//! Zero-API-key multi-source live keyword web search & cross-provider relevance reranker.
 //!
-//! When Cairn's local learned index has sparse matches (e.g. fresh install or brand-new
-//! keywords), Cairn fetches live results from public web sources in parallel/fallback order:
-//!   1. DuckDuckGo HTML (`https://html.duckduckgo.com/html/?q=...`)
-//!   2. DuckDuckGo Lite (`https://lite.duckduckgo.com/lite/?q=...`)
-//!   3. Mojeek HTML (`https://www.mojeek.com/search?q=...`)
-//!   4. DuckDuckGo Instant Answer JSON (`https://api.duckduckgo.com/?q=...&format=json`)
-//!   5. Wikipedia Search / OpenSearch API (`https://en.wikipedia.org/w/api.php`)
+//! When Cairn's local learned index has sparse or partial matches, Cairn queries diverse
+//! public web & knowledge sources concurrently under a shared deadline:
+//!   - General web SERPs: DuckDuckGo HTML, Bing HTML, DuckDuckGo Lite, Mojeek HTML
+//!   - Reference & instant facts: DuckDuckGo Instant Answer, Wikipedia Search/OpenSearch, Wikidata
+//!   - Rich community & developer sources: Hacker News Algolia, GitHub Repos, MDN (web-dev queries)
 //!
-//! Every returned URL is safety-checked via `inspect_url_safety`, deduplicated, and
-//! ingested into Cairn's local BM25F + PageRank index so future searches work offline
-//! and improve continuously from clicks, dwell time, and ratings.
+//! Every candidate is safety-checked via `inspect_url_safety`, deduplicated with multi-source
+//! consensus boosting, filtered by core-token relevance (dropping off-topic / decoy hits),
+//! reranked by exact-phrase + title/snippet/URL coverage + provider quality + domain diversity,
+//! and ingested into Cairn's local BM25F + PageRank index so future queries improve over time.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,9 +22,9 @@ use crate::json::Json;
 use crate::safety::inspect_url_safety;
 use crate::url::{percent_decode, ParsedUrl};
 
-const LIVE_TOTAL_DEADLINE: Duration = Duration::from_millis(3200);
-const LIVE_PROVIDER_TIMEOUT: Duration = Duration::from_millis(2500);
-const LIVE_GRACE_WINDOW: Duration = Duration::from_millis(350);
+const LIVE_TOTAL_DEADLINE: Duration = Duration::from_millis(4000);
+const LIVE_PROVIDER_TIMEOUT: Duration = Duration::from_millis(2800);
+const LIVE_GRACE_WINDOW: Duration = Duration::from_millis(550);
 
 /// Single live web search result ready for display and automatic local indexing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,104 +35,181 @@ pub struct LiveSearchResult {
     pub source: &'static str,
 }
 
-/// Query public web search sources concurrently under a tight shared deadline (`3.2 s`),
-/// returning early once useful hits arrive (`~0.3-0.6 s` typical) and merging unique safe hits
-/// in provider-priority order.
+#[derive(Clone)]
+struct SearchJob {
+    prio: u8,
+    url: String,
+    cfg: HttpConfig,
+    parser_id: u8,
+    is_primary_web: bool,
+}
+
+/// Query public web & knowledge sources concurrently under a tight shared deadline (`4.0 s`),
+/// filtering out off-topic hits and reranking merged candidates for precision and diversity.
 pub fn live_keyword_search(query: &str, limit: usize) -> Vec<LiveSearchResult> {
     let trimmed = query.trim();
     if trimmed.is_empty() || limit == 0 {
         return Vec::new();
     }
     let encoded = percent_encode_component(trimmed);
+    let core_terms = extract_core_terms(trimmed);
+    let subject_query = if core_terms.is_empty() {
+        trimmed.to_string()
+    } else {
+        core_terms.join(" ")
+    };
+    let subject_encoded = percent_encode_component(&subject_query);
+    let is_web_dev = looks_like_web_dev_query(&core_terms);
+    let is_tech = is_web_dev || looks_like_tech_query(&core_terms);
+
     let web_cfg = HttpConfig {
-        user_agent: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36"
+        user_agent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
             .to_string(),
         timeout: LIVE_PROVIDER_TIMEOUT,
-        max_body_bytes: 1_500_000,
+        max_body_bytes: 1_800_000,
         max_redirects: 4,
         enable_openssl_tls: true,
         block_private_ips: true,
     };
-    let wiki_cfg = HttpConfig {
-        user_agent: "CairnSearch/0.5 (+https://github.com/kunalbuddhewar0235-sudo/cairn-search)"
+    let api_cfg = HttpConfig {
+        user_agent: "CairnSearch/0.6 (+https://github.com/kunalbuddhewar0235-sudo/cairn-search)"
             .to_string(),
         ..web_cfg.clone()
     };
 
-    let jobs: Vec<(u8, String, HttpConfig, u8)> = vec![
-        (
-            0,
-            format!("https://html.duckduckgo.com/html/?q={encoded}"),
-            web_cfg.clone(),
-            0,
-        ),
-        (
-            1,
-            format!("https://lite.duckduckgo.com/lite/?q={encoded}"),
-            web_cfg.clone(),
-            1,
-        ),
-        (
-            2,
-            format!("https://www.mojeek.com/search?q={encoded}"),
-            web_cfg.clone(),
-            2,
-        ),
-        (
-            3,
-            format!("https://api.duckduckgo.com/?q={encoded}&format=json&no_html=1&skip_disambig=1"),
-            web_cfg,
-            3,
-        ),
-        (
-            4,
-            format!(
-                "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={encoded}&format=json&srlimit={}",
-                limit.min(8)
+    let mut jobs: Vec<SearchJob> = vec![
+        SearchJob {
+            prio: 0,
+            url: format!("https://html.duckduckgo.com/html/?q={encoded}"),
+            cfg: web_cfg.clone(),
+            parser_id: 0,
+            is_primary_web: true,
+        },
+        SearchJob {
+            prio: 1,
+            url: format!("https://www.bing.com/search?q={encoded}&setlang=en"),
+            cfg: web_cfg.clone(),
+            parser_id: 1,
+            is_primary_web: true,
+        },
+        SearchJob {
+            prio: 2,
+            url: format!("https://lite.duckduckgo.com/lite/?q={encoded}"),
+            cfg: web_cfg.clone(),
+            parser_id: 2,
+            is_primary_web: true,
+        },
+        SearchJob {
+            prio: 3,
+            url: format!("https://www.mojeek.com/search?q={encoded}"),
+            cfg: web_cfg.clone(),
+            parser_id: 3,
+            is_primary_web: true,
+        },
+        SearchJob {
+            prio: 4,
+            url: format!(
+                "https://api.duckduckgo.com/?q={encoded}&format=json&no_html=1&skip_disambig=1"
             ),
-            wiki_cfg.clone(),
-            4,
-        ),
-        (
-            5,
-            format!(
-                "https://en.wikipedia.org/w/api.php?action=opensearch&search={encoded}&limit={}&format=json",
-                limit.min(6)
+            cfg: web_cfg,
+            parser_id: 4,
+            is_primary_web: false,
+        },
+        SearchJob {
+            prio: 5,
+            url: format!(
+                "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={subject_encoded}&format=json&srlimit={}",
+                limit.clamp(6, 10)
             ),
-            wiki_cfg,
-            5,
-        ),
+            cfg: api_cfg.clone(),
+            parser_id: 5,
+            is_primary_web: false,
+        },
+        SearchJob {
+            prio: 6,
+            url: format!(
+                "https://en.wikipedia.org/w/api.php?action=opensearch&search={subject_encoded}&limit={}&format=json",
+                limit.clamp(4, 6)
+            ),
+            cfg: api_cfg.clone(),
+            parser_id: 6,
+            is_primary_web: false,
+        },
+        SearchJob {
+            prio: 7,
+            url: format!(
+                "https://www.wikidata.org/w/api.php?action=wbsearchentities&search={subject_encoded}&language=en&limit=5&format=json"
+            ),
+            cfg: api_cfg.clone(),
+            parser_id: 7,
+            is_primary_web: false,
+        },
+        SearchJob {
+            prio: 8,
+            url: format!(
+                "https://hn.algolia.com/api/v1/search?query={subject_encoded}&tags=story&hitsPerPage=8"
+            ),
+            cfg: api_cfg.clone(),
+            parser_id: 8,
+            is_primary_web: false,
+        },
     ];
 
+    if is_tech {
+        jobs.push(SearchJob {
+            prio: 9,
+            url: format!(
+                "https://api.github.com/search/repositories?q={subject_encoded}&per_page=6&sort=stars"
+            ),
+            cfg: api_cfg.clone(),
+            parser_id: 9,
+            is_primary_web: false,
+        });
+    }
+    if is_web_dev {
+        jobs.push(SearchJob {
+            prio: 10,
+            url: format!("https://developer.mozilla.org/api/v1/search?q={subject_encoded}&size=5"),
+            cfg: api_cfg,
+            parser_id: 10,
+            is_primary_web: false,
+        });
+    }
+
     let total_jobs = jobs.len();
-    let (tx, rx) = mpsc::channel::<(u8, Vec<LiveSearchResult>)>();
-    for (prio, url, cfg, parser_id) in jobs {
+    let (tx, rx) = mpsc::channel::<(u8, bool, Vec<LiveSearchResult>)>();
+    for job in jobs {
         let tx = tx.clone();
         thread::spawn(move || {
-            let parsed = match fetch_url(&url, &cfg) {
+            let parsed = match fetch_url(&job.url, &job.cfg) {
                 Ok(resp) if resp.status == 200 => {
                     let body = resp.text_lossy();
-                    match parser_id {
+                    match job.parser_id {
                         0 => parse_ddg_html(&body),
-                        1 => parse_ddg_lite(&body),
-                        2 => parse_mojeek_html(&body),
-                        3 => parse_ddg_instant_json(&body),
-                        4 => parse_wiki_query_json(&body),
-                        _ => parse_wiki_opensearch_json(&body),
+                        1 => parse_bing_html(&body),
+                        2 => parse_ddg_lite(&body),
+                        3 => parse_mojeek_html(&body),
+                        4 => parse_ddg_instant_json(&body),
+                        5 => parse_wiki_query_json(&body),
+                        6 => parse_wiki_opensearch_json(&body),
+                        7 => parse_wikidata_search_json(&body),
+                        8 => parse_hn_algolia_json(&body),
+                        9 => parse_github_repos_json(&body),
+                        _ => parse_mdn_search_json(&body),
                     }
                 }
                 _ => Vec::new(),
             };
-            let _ = tx.send((prio, parsed));
+            let _ = tx.send((job.prio, job.is_primary_web, parsed));
         });
     }
     drop(tx);
 
     let deadline = Instant::now() + LIVE_TOTAL_DEADLINE;
     let mut grace_deadline: Option<Instant> = None;
-    let mut buckets: Vec<Vec<LiveSearchResult>> = vec![Vec::new(); total_jobs];
+    let mut buckets: Vec<Vec<LiveSearchResult>> = Vec::with_capacity(total_jobs);
     let mut received = 0usize;
-    let mut total_hits_seen = 0usize;
+    let mut total_relevant = 0usize;
 
     while received < total_jobs {
         let now = Instant::now();
@@ -143,15 +219,15 @@ pub fn live_keyword_search(query: &str, limit: usize) -> Vec<LiveSearchResult> {
         }
         let wait = active_deadline.saturating_duration_since(now);
         match rx.recv_timeout(wait) {
-            Ok((prio, items)) => {
-                let count = items.len();
-                if let Some(slot) = buckets.get_mut(prio as usize) {
-                    total_hits_seen += count;
-                    *slot = items;
-                }
-                // Return quickly once primary web hits arrive OR enough fallback hits are ready.
+            Ok((_prio, is_primary_web, items)) => {
+                let relevant_in_batch = items
+                    .iter()
+                    .filter(|it| count_core_hits(it, &core_terms) > 0)
+                    .count();
+                total_relevant += relevant_in_batch;
+                buckets.push(items);
                 if grace_deadline.is_none()
-                    && ((prio == 0 && count >= 1) || total_hits_seen >= 3)
+                    && ((is_primary_web && relevant_in_batch >= 3) || total_relevant >= 8)
                 {
                     grace_deadline = Some(Instant::now() + LIVE_GRACE_WINDOW);
                 }
@@ -161,16 +237,7 @@ pub fn live_keyword_search(query: &str, limit: usize) -> Vec<LiveSearchResult> {
         }
     }
 
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out: Vec<LiveSearchResult> = Vec::new();
-    for items in buckets {
-        push_unique(&mut out, &mut seen, items, limit);
-        if out.len() >= limit {
-            break;
-        }
-    }
-    out.truncate(limit);
-    out
+    rank_and_merge_results(trimmed, buckets, limit, is_tech, is_web_dev)
 }
 
 fn fetch_url(raw: &str, cfg: &HttpConfig) -> Result<crate::http_client::HttpResponse, String> {
@@ -178,33 +245,314 @@ fn fetch_url(raw: &str, cfg: &HttpConfig) -> Result<crate::http_client::HttpResp
     fetch(&parsed, cfg)
 }
 
-fn push_unique(
-    dst: &mut Vec<LiveSearchResult>,
-    seen: &mut HashSet<String>,
-    items: Vec<LiveSearchResult>,
+/// Rank, deduplicate (with consensus boosting), drop off-topic results, and preserve domain diversity.
+pub fn rank_and_merge_results(
+    query: &str,
+    buckets: Vec<Vec<LiveSearchResult>>,
     limit: usize,
-) {
-    for item in items {
-        if dst.len() >= limit {
-            break;
-        }
-        if !inspect_url_safety(&item.url).safe_to_open {
-            continue;
-        }
-        let Ok(parsed) = ParsedUrl::parse(&item.url) else {
-            continue;
-        };
-        let canon = parsed.canonical();
-        if item.title.trim().is_empty() || !seen.insert(canon.clone()) {
-            continue;
-        }
-        dst.push(LiveSearchResult {
-            url: canon,
-            title: item.title.trim().to_string(),
-            snippet: item.snippet.trim().to_string(),
-            source: item.source,
-        });
+    is_tech: bool,
+    is_web_dev: bool,
+) -> Vec<LiveSearchResult> {
+    if limit == 0 {
+        return Vec::new();
     }
+    let query_low = query.trim().to_ascii_lowercase();
+    let core_terms = extract_core_terms(query);
+    let phrase = if core_terms.len() >= 2 {
+        core_terms.join(" ")
+    } else {
+        query_low.clone()
+    };
+
+    struct Merged {
+        result: LiveSearchResult,
+        host: String,
+        sources: HashSet<&'static str>,
+        best_provider_score: f64,
+        best_pos_bonus: f64,
+    }
+
+    let mut by_url: HashMap<String, Merged> = HashMap::new();
+
+    for items in buckets {
+        for (pos, item) in items.into_iter().enumerate() {
+            let title = item.title.trim();
+            if title.is_empty() || !inspect_url_safety(&item.url).safe_to_open {
+                continue;
+            }
+            let Ok(parsed) = ParsedUrl::parse(&item.url) else {
+                continue;
+            };
+            let canon = normalize_result_url(parsed.canonical());
+            let host = parsed.host.to_ascii_lowercase();
+            let snippet = item.snippet.trim();
+            let prov_prior = provider_prior(item.source, is_tech, is_web_dev);
+            let pos_bonus = 0.22 / (1.0 + pos as f64 * 0.28);
+
+            if let Some(existing) = by_url.get_mut(&canon) {
+                existing.sources.insert(item.source);
+                if snippet.len() > existing.result.snippet.len() {
+                    existing.result.snippet = snippet.to_string();
+                }
+                if title.len() > existing.result.title.len() && existing.result.title.len() < 16 {
+                    existing.result.title = title.to_string();
+                }
+                if prov_prior > existing.best_provider_score {
+                    existing.best_provider_score = prov_prior;
+                    existing.result.source = item.source;
+                }
+                if pos_bonus > existing.best_pos_bonus {
+                    existing.best_pos_bonus = pos_bonus;
+                }
+            } else {
+                let mut sources = HashSet::new();
+                sources.insert(item.source);
+                by_url.insert(
+                    canon.clone(),
+                    Merged {
+                        result: LiveSearchResult {
+                            url: canon,
+                            title: title.to_string(),
+                            snippet: snippet.to_string(),
+                            source: item.source,
+                        },
+                        host,
+                        sources,
+                        best_provider_score: prov_prior,
+                        best_pos_bonus: pos_bonus,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut scored: Vec<(f64, String, LiveSearchResult)> = Vec::with_capacity(by_url.len());
+    for entry in by_url.into_values() {
+        let title_low = entry.result.title.to_ascii_lowercase();
+        let snip_low = entry.result.snippet.to_ascii_lowercase();
+        let url_low = entry.result.url.to_ascii_lowercase();
+
+        let (title_hits, snip_hits, url_hits, any_hits) =
+            coverage_counts(&title_low, &snip_low, &url_low, &core_terms);
+
+        if !core_terms.is_empty() && any_hits == 0 {
+            continue;
+        }
+
+        let n_core = core_terms.len().max(1) as f64;
+        let title_cov = title_hits as f64 / n_core;
+        let snip_cov = snip_hits as f64 / n_core;
+        let url_cov = url_hits as f64 / n_core;
+        let any_cov = any_hits as f64 / n_core;
+
+        let mut score = entry.best_provider_score + entry.best_pos_bonus;
+        score += 1.20 * title_cov + 0.55 * snip_cov + 0.35 * url_cov + 0.90 * any_cov;
+
+        if phrase.len() >= 4 {
+            if title_low.contains(&phrase) || title_low.contains(&query_low) {
+                score += 0.60;
+            } else if snip_low.contains(&phrase) || snip_low.contains(&query_low) {
+                score += 0.28;
+            }
+        }
+        // Consensus bonus when multiple independent providers agree on the same URL.
+        if entry.sources.len() > 1 {
+            score += 0.28 * (entry.sources.len() - 1) as f64;
+        }
+        // Prefer richer snippets over bare links.
+        let slen = entry.result.snippet.len();
+        if slen >= 50 {
+            score += 0.08;
+        } else if slen == 0 {
+            score -= 0.08;
+        }
+        // Penalize partial matches when multi-word queries have fuller alternatives.
+        if core_terms.len() >= 2 && any_cov < 0.5 {
+            score *= 0.20;
+        } else if core_terms.len() >= 2 && any_cov < 1.0 {
+            score *= 0.78;
+        }
+
+        scored.push((score, entry.host, entry.result));
+    }
+
+    // Greedy diversity-aware selection so one domain does not crowd out all slots.
+    let mut host_counts: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<LiveSearchResult> = Vec::with_capacity(limit);
+    while out.len() < limit && !scored.is_empty() {
+        let mut best_idx = 0usize;
+        let mut best_eff = f64::NEG_INFINITY;
+        for (i, (raw_score, host, _)) in scored.iter().enumerate() {
+            let used = *host_counts.get(host).unwrap_or(&0) as i32;
+            let div = if used >= 3 && scored.len() > limit - out.len() {
+                0.28
+            } else {
+                0.76_f64.powi(used)
+            };
+            let eff = *raw_score * div;
+            if eff > best_eff {
+                best_eff = eff;
+                best_idx = i;
+            }
+        }
+        let (_s, host, res) = scored.swap_remove(best_idx);
+        *host_counts.entry(host).or_insert(0) += 1;
+        out.push(res);
+    }
+    out
+}
+
+fn normalize_result_url(canon: String) -> String {
+    let mut out = if let Some(rest) = canon.strip_prefix("https://m.wikipedia.org/") {
+        format!("https://en.wikipedia.org/{rest}")
+    } else if let Some(rest) = canon.strip_prefix("http://m.wikipedia.org/") {
+        format!("https://en.wikipedia.org/{rest}")
+    } else {
+        canon
+    };
+    if out.ends_with('/') {
+        let slash_count = out.bytes().filter(|&b| b == b'/').count();
+        if slash_count > 3 {
+            out.pop();
+        }
+    }
+    out
+}
+
+fn provider_prior(source: &'static str, is_tech: bool, is_web_dev: bool) -> f64 {
+    match source {
+        "ddg" => 0.48,
+        "bing" => 0.42,
+        "ddg-lite" => 0.42,
+        "mojeek" => 0.40,
+        "ddg-instant" => 0.44,
+        "wikipedia" => 0.36,
+        "mdn" => {
+            if is_web_dev {
+                0.46
+            } else {
+                0.20
+            }
+        }
+        "hn" => {
+            if is_tech {
+                0.34
+            } else {
+                0.20
+            }
+        }
+        "github" => {
+            if is_tech {
+                0.32
+            } else {
+                0.14
+            }
+        }
+        "wikidata" => 0.22,
+        _ => 0.20,
+    }
+}
+
+fn extract_core_terms(query: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "a", "an", "the", "is", "are", "was", "were", "be", "been", "to", "of", "in", "for", "on",
+        "with", "at", "by", "from", "as", "or", "and", "not", "it", "its", "this", "that", "how",
+        "what", "why", "when", "where", "who", "which", "can", "could", "should", "do", "does",
+        "did", "will", "would", "best", "top", "good", "vs", "me", "my", "you", "your", "i",
+        "about", "into",
+    ];
+    let mut all = Vec::new();
+    let mut core = Vec::new();
+    for raw in query.split(|c: char| !c.is_alphanumeric() && c != '+' && c != '#') {
+        let tok = raw.trim().to_ascii_lowercase();
+        if tok.len() < 2 {
+            continue;
+        }
+        if !all.contains(&tok) {
+            all.push(tok.clone());
+        }
+        if !STOP.contains(&tok.as_str()) && !core.contains(&tok) {
+            core.push(tok);
+        }
+    }
+    if core.is_empty() {
+        all
+    } else {
+        core
+    }
+}
+
+fn term_matches(haystack: &str, term: &str) -> bool {
+    if haystack.contains(term) {
+        return true;
+    }
+    if term.len() >= 5 {
+        let stem = if let Some(s) = term.strip_suffix("ing") {
+            s
+        } else if let Some(s) = term.strip_suffix("ed") {
+            s
+        } else if let Some(s) = term.strip_suffix('s') {
+            s
+        } else {
+            term
+        };
+        if stem.len() >= 4 && haystack.contains(stem) {
+            return true;
+        }
+    }
+    false
+}
+
+fn coverage_counts(title: &str, snip: &str, url: &str, core: &[String]) -> (usize, usize, usize, usize) {
+    let (mut t, mut s, mut u, mut any) = (0usize, 0usize, 0usize, 0usize);
+    for term in core {
+        let tm = term_matches(title, term);
+        let sm = term_matches(snip, term);
+        let um = term_matches(url, term);
+        if tm {
+            t += 1;
+        }
+        if sm {
+            s += 1;
+        }
+        if um {
+            u += 1;
+        }
+        if tm || sm || um {
+            any += 1;
+        }
+    }
+    (t, s, u, any)
+}
+
+fn count_core_hits(item: &LiveSearchResult, core: &[String]) -> usize {
+    if core.is_empty() {
+        return usize::from(!item.title.trim().is_empty());
+    }
+    let t = item.title.to_ascii_lowercase();
+    let s = item.snippet.to_ascii_lowercase();
+    let u = item.url.to_ascii_lowercase();
+    coverage_counts(&t, &s, &u, core).3
+}
+
+fn looks_like_web_dev_query(terms: &[String]) -> bool {
+    const WEB: &[&str] = &[
+        "html", "css", "js", "javascript", "typescript", "dom", "flexbox", "flex", "grid", "svg",
+        "canvas", "webgl", "fetch", "cors", "http", "https", "aria", "browser", "webview",
+        "mdn", "promise", "async", "cookie", "cookies", "indexeddb", "websocket", "webrtc",
+    ];
+    terms.iter().any(|t| WEB.contains(&t.as_str()))
+}
+
+fn looks_like_tech_query(terms: &[String]) -> bool {
+    const TECH: &[&str] = &[
+        "rust", "python", "java", "kotlin", "swift", "golang", "go", "c++", "cpp", "csharp",
+        "node", "react", "vue", "svelte", "angular", "linux", "android", "ios", "docker",
+        "kubernetes", "git", "github", "api", "sql", "postgres", "sqlite", "redis", "json",
+        "regex", "compiler", "algorithm", "programming", "code", "framework", "library", "sdk",
+        "cli", "app", "software", "open", "kernel", "cpu", "gpu", "ai", "llm", "neural", "wasm",
+    ];
+    terms.iter().any(|t| TECH.contains(&t.as_str()))
 }
 
 /// Parse DuckDuckGo HTML endpoint (`result__a` + `result__snippet`).
@@ -255,6 +603,66 @@ pub fn parse_ddg_html(html: &str) -> Vec<LiveSearchResult> {
                 source: "ddg",
             });
         }
+    }
+    results
+}
+
+/// Parse Bing HTML organic results (`<li class="b_algo"` blocks).
+pub fn parse_bing_html(html: &str) -> Vec<LiveSearchResult> {
+    let mut results = Vec::new();
+    let mut parts = html.split("<li class=\"b_algo\"");
+    let _ = parts.next();
+    for block in parts {
+        let block_end = block.find("</li>").unwrap_or(block.len().min(6000));
+        let item = &block[..block_end];
+        if item.contains("b_ad") || item.contains("aclick?") {
+            continue;
+        }
+        // Locate organic title link inside b_algoheader or <h2>.
+        let anchor_src = item
+            .find("class=\"b_algoheader\"")
+            .map(|i| &item[i..])
+            .or_else(|| item.find("<h2").map(|i| &item[i..]));
+        let Some(seg) = anchor_src else {
+            continue;
+        };
+        let Some(a_rel) = seg.find("<a ") else {
+            continue;
+        };
+        let a_start = a_rel;
+        let Some(tag_end_rel) = seg[a_start..].find('>') else {
+            continue;
+        };
+        let open_tag = &seg[a_start..a_start + tag_end_rel + 1];
+        let body_start = a_start + tag_end_rel + 1;
+        let Some(close_rel) = seg[body_start..].find("</a>") else {
+            continue;
+        };
+        let raw_title = &seg[body_start..body_start + close_rel];
+        let Some(raw_href) = extract_attr(open_tag, "href") else {
+            continue;
+        };
+        let Some(url) = unwrap_bing_redirect(&raw_href) else {
+            continue;
+        };
+        let title = clean_html_text(raw_title);
+        if title.is_empty() {
+            continue;
+        }
+
+        let snippet = extract_between_tag(item, "class=\"b_lineclamp", "</p>")
+            .or_else(|| {
+                item.find("class=\"b_caption\"")
+                    .and_then(|ci| extract_between_tag(&item[ci..], "<p", "</p>"))
+            })
+            .unwrap_or_default();
+
+        results.push(LiveSearchResult {
+            url,
+            title,
+            snippet,
+            source: "bing",
+        });
     }
     results
 }
@@ -455,6 +863,153 @@ pub fn parse_wiki_opensearch_json(raw: &str) -> Vec<LiveSearchResult> {
     out
 }
 
+/// Parse Wikidata `action=wbsearchentities` JSON.
+pub fn parse_wikidata_search_json(raw: &str) -> Vec<LiveSearchResult> {
+    let Ok(json) = Json::parse(raw) else {
+        return Vec::new();
+    };
+    let Some(items) = json.get("search").and_then(Json::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let desc = item.get("description").and_then(Json::as_str).unwrap_or("").trim();
+            if desc.is_empty() || desc.to_ascii_lowercase().contains("wikimedia disambiguation") {
+                return None;
+            }
+            let label = item
+                .get("label")
+                .and_then(Json::as_str)
+                .or_else(|| item.get("title").and_then(Json::as_str))?
+                .trim();
+            let raw_url = item.get("url").and_then(Json::as_str)?.trim();
+            let url = if raw_url.starts_with("//") {
+                format!("https:{raw_url}")
+            } else if raw_url.starts_with("https://") || raw_url.starts_with("http://") {
+                raw_url.to_string()
+            } else {
+                return None;
+            };
+            Some(LiveSearchResult {
+                url,
+                title: label.to_string(),
+                snippet: desc.to_string(),
+                source: "wikidata",
+            })
+        })
+        .collect()
+}
+
+/// Parse Hacker News Algolia `api/v1/search` JSON.
+pub fn parse_hn_algolia_json(raw: &str) -> Vec<LiveSearchResult> {
+    let Ok(json) = Json::parse(raw) else {
+        return Vec::new();
+    };
+    let Some(hits) = json.get("hits").and_then(Json::as_array) else {
+        return Vec::new();
+    };
+    hits.iter()
+        .filter_map(|hit| {
+            let title = hit.get("title").and_then(Json::as_str)?.trim();
+            let url = hit.get("url").and_then(Json::as_str)?.trim();
+            if title.is_empty() || (!url.starts_with("https://") && !url.starts_with("http://")) {
+                return None;
+            }
+            let pts = hit.get("points").and_then(Json::as_f64).unwrap_or(0.0) as u64;
+            let comments = hit.get("num_comments").and_then(Json::as_f64).unwrap_or(0.0) as u64;
+            let snippet = match hit.get("story_text").and_then(Json::as_str) {
+                Some(txt) if !txt.trim().is_empty() => clean_html_text(txt),
+                _ => {
+                    if pts > 0 {
+                        format!("{title} — referenced on Hacker News ({pts} points, {comments} comments).")
+                    } else {
+                        format!("{title} — web article indexed via Hacker News.")
+                    }
+                }
+            };
+            Some(LiveSearchResult {
+                url: url.to_string(),
+                title: title.to_string(),
+                snippet,
+                source: "hn",
+            })
+        })
+        .collect()
+}
+
+/// Parse GitHub `search/repositories` JSON.
+pub fn parse_github_repos_json(raw: &str) -> Vec<LiveSearchResult> {
+    let Ok(json) = Json::parse(raw) else {
+        return Vec::new();
+    };
+    let Some(items) = json.get("items").and_then(Json::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let full_name = item.get("full_name").and_then(Json::as_str)?.trim();
+            let url = item.get("html_url").and_then(Json::as_str)?.trim();
+            let desc = item
+                .get("description")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .trim();
+            let stars = item
+                .get("stargazers_count")
+                .and_then(Json::as_f64)
+                .unwrap_or(0.0) as u64;
+            let lang = item
+                .get("language")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .trim();
+            let mut snippet = desc.to_string();
+            if !snippet.is_empty() {
+                snippet.push(' ');
+            }
+            if !lang.is_empty() {
+                snippet.push_str(&format!("[{lang} · {stars} stars on GitHub]"));
+            } else {
+                snippet.push_str(&format!("[{stars} stars on GitHub]"));
+            }
+            Some(LiveSearchResult {
+                url: url.to_string(),
+                title: full_name.to_string(),
+                snippet,
+                source: "github",
+            })
+        })
+        .collect()
+}
+
+/// Parse MDN Web Docs `api/v1/search` JSON.
+pub fn parse_mdn_search_json(raw: &str) -> Vec<LiveSearchResult> {
+    let Ok(json) = Json::parse(raw) else {
+        return Vec::new();
+    };
+    let Some(docs) = json.get("documents").and_then(Json::as_array) else {
+        return Vec::new();
+    };
+    docs.iter()
+        .filter_map(|d| {
+            let title = d.get("title").and_then(Json::as_str)?.trim();
+            let path = d.get("mdn_url").and_then(Json::as_str)?.trim();
+            if !path.starts_with('/') {
+                return None;
+            }
+            let summary = d.get("summary").and_then(Json::as_str).unwrap_or("").trim();
+            Some(LiveSearchResult {
+                url: format!("https://developer.mozilla.org{path}"),
+                title: format!("{title} — MDN Web Docs"),
+                snippet: summary.to_string(),
+                source: "mdn",
+            })
+        })
+        .collect()
+}
+
 fn unwrap_ddg_redirect(raw_href: &str) -> Option<String> {
     let href = decode_entities(raw_href.trim());
     if href.starts_with("http://") || href.starts_with("https://") {
@@ -473,6 +1028,59 @@ fn unwrap_ddg_redirect(raw_href: &str) -> Option<String> {
     None
 }
 
+fn unwrap_bing_redirect(raw_href: &str) -> Option<String> {
+    let href = decode_entities(raw_href.trim());
+    if !href.starts_with("http://") && !href.starts_with("https://") {
+        return None;
+    }
+    if href.contains("bing.com/ck/a")
+        && let Some((_, q)) = href.split_once('?')
+    {
+        for part in q.split('&') {
+            if let Some(val) = part.strip_prefix("u=") {
+                let encoded = val.strip_prefix("a1").unwrap_or(val);
+                if let Some(bytes) = base64url_decode(encoded)
+                    && let Ok(decoded) = String::from_utf8(bytes)
+                    && (decoded.starts_with("https://") || decoded.starts_with("http://"))
+                {
+                    return Some(decoded);
+                }
+            }
+        }
+        return None;
+    }
+    if href.contains("bing.com/aclick") || href.contains("bing.com/search") {
+        return None;
+    }
+    Some(href)
+}
+
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'-' | b'+' => Some(62),
+            b'_' | b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean = input.trim_end_matches('=');
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in clean.as_bytes() {
+        buf = (buf << 6) | u32::from(val(b)?);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
 fn extract_uddg_param(query: &str) -> Option<String> {
     for part in query.split('&') {
         if let Some(val) = part.strip_prefix("uddg=") {
@@ -483,6 +1091,14 @@ fn extract_uddg_param(query: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn extract_between_tag(html: &str, open_marker: &str, close_tag: &str) -> Option<String> {
+    let idx = html.find(open_marker)?;
+    let open_end = html[idx..].find('>')? + idx + 1;
+    let end = html[open_end..].find(close_tag)? + open_end;
+    let txt = clean_html_text(&html[open_end..end]);
+    if txt.is_empty() { None } else { Some(txt) }
 }
 
 fn extract_attr(tag: &str, name: &str) -> Option<String> {
@@ -549,11 +1165,89 @@ mod tests {
     }
 
     #[test]
+    fn parses_bing_html_and_base64_redirect() {
+        // https://example.org/pasta -> aHR0cHM6Ly9leGFtcGxlLm9yZy9wYXN0YQ
+        let sample = r#"
+        <ul>
+        <li class="b_algo"><div class="b_algoheader"><a href="https://www.bing.com/ck/a?!&amp;u=a1aHR0cHM6Ly9leGFtcGxlLm9yZy9wYXN0YQ&amp;ntb=1"><h2>Best Pasta Recipe</h2></a></div>
+        <div class="b_caption"><p class="b_lineclamp2">Simple authentic <strong>pasta</strong> recipe in 20 minutes.</p></div></li>
+        </ul>"#;
+        let items = parse_bing_html(sample);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].url, "https://example.org/pasta");
+        assert_eq!(items[0].title, "Best Pasta Recipe");
+        assert!(items[0].snippet.contains("20 minutes"));
+    }
+
+    #[test]
     fn parses_wiki_opensearch_json() {
         let sample = r#"["rust",["Rust (programming language)"],["Systems language"],["https://en.wikipedia.org/wiki/Rust_(programming_language)"]]"#;
         let items = parse_wiki_opensearch_json(sample);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "Rust (programming language)");
         assert_eq!(items[0].snippet, "Systems language");
+    }
+
+    #[test]
+    fn parses_hn_github_mdn_and_wikidata_json() {
+        let hn = r#"{"hits":[{"title":"Rust 1.90","url":"https://blog.rust-lang.org/1.90","points":420,"num_comments":120}]}"#;
+        let hn_res = parse_hn_algolia_json(hn);
+        assert_eq!(hn_res.len(), 1);
+        assert!(hn_res[0].snippet.contains("420 points"));
+
+        let gh = r#"{"items":[{"full_name":"tokio-rs/tokio","html_url":"https://github.com/tokio-rs/tokio","description":"Async runtime for Rust","stargazers_count":28000,"language":"Rust"}]}"#;
+        let gh_res = parse_github_repos_json(gh);
+        assert_eq!(gh_res.len(), 1);
+        assert!(gh_res[0].snippet.contains("Rust · 28000 stars"));
+
+        let mdn = r#"{"documents":[{"title":"Flexbox","mdn_url":"/en-US/docs/CSS/Flexbox","summary":"Layout method."}]}"#;
+        let mdn_res = parse_mdn_search_json(mdn);
+        assert_eq!(mdn_res.len(), 1);
+        assert_eq!(mdn_res[0].url, "https://developer.mozilla.org/en-US/docs/CSS/Flexbox");
+
+        let wd = r#"{"search":[{"label":"Rust","description":"memory-safe programming language","url":"//www.wikidata.org/wiki/Q575650"},{"label":"Foo","description":"Wikimedia disambiguation page","url":"//www.wikidata.org/wiki/Q1"}]}"#;
+        let wd_res = parse_wikidata_search_json(wd);
+        assert_eq!(wd_res.len(), 1);
+        assert_eq!(wd_res[0].url, "https://www.wikidata.org/wiki/Q575650");
+    }
+
+    #[test]
+    fn reranker_drops_off_topic_and_boosts_consensus_and_relevance() {
+        let bing_items = vec![
+            LiveSearchResult {
+                url: "https://nl.example/best".into(),
+                title: "Gemeente Best".into(),
+                snippet: "Dutch municipality in North Brabant.".into(),
+                source: "bing",
+            },
+            LiveSearchResult {
+                url: "https://cook.example/pasta".into(),
+                title: "Best Pasta Recipe Guide".into(),
+                snippet: "Authentic Italian pasta recipe with tomato sauce.".into(),
+                source: "bing",
+            },
+        ];
+        let wiki_items = vec![LiveSearchResult {
+            url: "https://en.wikipedia.org/wiki/Pasta".into(),
+            title: "Pasta".into(),
+            snippet: "Pasta is a type of food made from durum wheat.".into(),
+            source: "wikipedia",
+        }];
+        let ddg_items = vec![LiveSearchResult {
+            url: "https://cook.example/pasta/".into(),
+            title: "Pasta Recipe".into(),
+            snippet: "Authentic Italian pasta recipe with garlic and fresh basil.".into(),
+            source: "ddg",
+        }];
+        let ranked = rank_and_merge_results(
+            "best pasta recipe",
+            vec![bing_items, wiki_items, ddg_items],
+            5,
+            false,
+            false,
+        );
+        assert_eq!(ranked.len(), 2, "off-topic 'Gemeente Best' must be dropped");
+        assert_eq!(ranked[0].url, "https://cook.example/pasta");
+        assert!(ranked[0].snippet.contains("basil"));
     }
 }

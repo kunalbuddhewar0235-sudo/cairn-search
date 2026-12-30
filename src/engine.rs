@@ -90,7 +90,7 @@ impl CairnEngine {
     /// Open an engine backed by `state_path`, loading the base snapshot and replaying any `.wal`.
     pub fn open(state_path: impl AsRef<Path>) -> Result<Self, String> {
         let path = state_path.as_ref().to_path_buf();
-        let (index, mut learner) = if path.exists() {
+        let (mut index, mut learner) = if path.exists() {
             load_state(&path)?
         } else {
             (SearchIndex::new(), LearningEngine::new())
@@ -98,13 +98,44 @@ impl CairnEngine {
 
         // Replay durable WAL mutations appended since the last snapshot compaction.
         let ops = read_wal(&path);
+        let mut docs_dirty = false;
         for op in ops {
             match op {
+                WalOp::UpsertDoc {
+                    url,
+                    title,
+                    description,
+                    headings,
+                    body,
+                    fetched_at,
+                    depth,
+                } => {
+                    let page = CrawledPage {
+                        url,
+                        title,
+                        description,
+                        headings,
+                        content_hash: fnv1a_64(body.as_bytes()),
+                        body,
+                        links: Vec::new(),
+                        fetched_at,
+                        status: 200,
+                        depth: depth.into(),
+                        etag: None,
+                        last_modified: None,
+                    };
+                    index.upsert_page(&page);
+                    docs_dirty = true;
+                }
                 WalOp::Click {
                     query_id,
                     doc_id,
                     dwell_secs,
                 } => {
+                    if docs_dirty {
+                        index.finalize_incremental();
+                        docs_dirty = false;
+                    }
                     let keys = index
                         .doc_key_stems
                         .get(&doc_id)
@@ -117,6 +148,10 @@ impl CairnEngine {
                     doc_id,
                     rating,
                 } => {
+                    if docs_dirty {
+                        index.finalize_incremental();
+                        docs_dirty = false;
+                    }
                     if index.docs.contains_key(&doc_id) {
                         let keys = index
                             .doc_key_stems
@@ -128,6 +163,9 @@ impl CairnEngine {
                 }
                 WalOp::ResetLearning => learner.reset(),
             }
+        }
+        if docs_dirty {
+            index.finalize_incremental();
         }
 
         Ok(Self {
@@ -659,11 +697,30 @@ impl CairnEngine {
                 last_modified: None,
             };
             self.index.upsert_page(&page);
+            if let Some(path) = &self.state_path {
+                let _ = append_wal(
+                    path,
+                    &WalOp::UpsertDoc {
+                        url: page.url,
+                        title: page.title,
+                        description: page.description,
+                        headings: page.headings,
+                        body: page.body,
+                        fetched_at: page.fetched_at,
+                        depth: page.depth.min(u8::MAX as usize) as u8,
+                    },
+                );
+            }
             added += 1;
         }
         if added > 0 {
             self.index.finalize_incremental();
             self.retrieval_cache.clear();
+            if let Some(path) = self.state_path.clone()
+                && wal_size_bytes(&path) >= WAL_AUTO_COMPACT_BYTES
+            {
+                let _ = self.compact();
+            }
         }
         added
     }

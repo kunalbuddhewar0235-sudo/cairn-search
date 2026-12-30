@@ -19,16 +19,96 @@ pub const MIN_LOOPS: u8 = 1;
 pub const MAX_LOOPS: u8 = 4;
 pub const DEFAULT_LOOPS: u8 = 2;
 
-/// Cached forward trace used for lightweight online backpropagation.
+/// Cached full forward trace across all `k ∈ {1..=4}` steps for exact BPTT.
 #[derive(Debug, Clone, Copy)]
 pub struct LatentTrace {
+    pub x_clamped: [f64; IN_DIM],
     pub h_in: [f64; LATENT_DIM],
-    pub h_prev: [f64; LATENT_DIM],
-    pub h_final: [f64; LATENT_DIM],
-    pub gate: [f64; LATENT_DIM],
-    pub cand: [f64; LATENT_DIM],
+    pub h_states: [[f64; LATENT_DIM]; MAX_LOOPS as usize + 1],
+    pub pre_norm: [[f64; LATENT_DIM]; MAX_LOOPS as usize],
+    pub rms_inv: [f64; MAX_LOOPS as usize],
+    pub gates: [[f64; LATENT_DIM]; MAX_LOOPS as usize],
+    pub cands: [[f64; LATENT_DIM]; MAX_LOOPS as usize],
+    pub c0_vals: [f64; MAX_LOOPS as usize],
+    pub c1: f64,
+    pub raw_out: f64,
     pub delta: f64,
     pub loops: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RankerGrads {
+    w_in: [f64; LATENT_DIM],
+    b_in: [f64; LATENT_DIM],
+    w_h: [[f64; LATENT_DIM]; LATENT_DIM],
+    w_rein: [f64; LATENT_DIM],
+    w_c0: [f64; LATENT_DIM],
+    w_c1: [f64; LATENT_DIM],
+    b_r: [f64; LATENT_DIM],
+    b_gate: [f64; LATENT_DIM],
+    w_out: [f64; LATENT_DIM],
+}
+
+impl RankerGrads {
+    fn zeros() -> Self {
+        Self {
+            w_in: [0.0; LATENT_DIM],
+            b_in: [0.0; LATENT_DIM],
+            w_h: [[0.0; LATENT_DIM]; LATENT_DIM],
+            w_rein: [0.0; LATENT_DIM],
+            w_c0: [0.0; LATENT_DIM],
+            w_c1: [0.0; LATENT_DIM],
+            b_r: [0.0; LATENT_DIM],
+            b_gate: [0.0; LATENT_DIM],
+            w_out: [0.0; LATENT_DIM],
+        }
+    }
+
+    fn l2_norm(&self) -> f64 {
+        let mut s = 0.0;
+        for arr in [
+            &self.w_in,
+            &self.b_in,
+            &self.w_rein,
+            &self.w_c0,
+            &self.w_c1,
+            &self.b_r,
+            &self.b_gate,
+            &self.w_out,
+        ] {
+            for &v in arr {
+                s += v * v;
+            }
+        }
+        for row in &self.w_h {
+            for &v in row {
+                s += v * v;
+            }
+        }
+        s.sqrt()
+    }
+
+    fn scale(&mut self, factor: f64) {
+        for arr in [
+            &mut self.w_in,
+            &mut self.b_in,
+            &mut self.w_rein,
+            &mut self.w_c0,
+            &mut self.w_c1,
+            &mut self.b_r,
+            &mut self.b_gate,
+            &mut self.w_out,
+        ] {
+            for v in arr {
+                *v *= factor;
+            }
+        }
+        for row in &mut self.w_h {
+            for v in row {
+                *v *= factor;
+            }
+        }
+    }
 }
 
 /// Compact shared-weight looped residual ranker with elastic compute dial `k ∈ {1..=4}`.
@@ -112,25 +192,31 @@ impl ElasticRecurrentRanker {
         self.loop_count = keep_k;
     }
 
-    /// Run `k` shared recurrent refinement steps and return `(score_delta, trace)`.
+    /// Run `k` shared recurrent refinement steps and return `(score_delta, full_trace)`.
     pub fn forward(&self, features: &[f64; IN_DIM], loops: u8) -> (f64, LatentTrace) {
         let k = loops.clamp(MIN_LOOPS, MAX_LOOPS);
+        let mut x_clamped = [0.0; IN_DIM];
         let mut h_in = [0.0; LATENT_DIM];
         for i in 0..LATENT_DIM {
             let x = features[i].clamp(-4.0, 4.0);
+            x_clamped[i] = x;
             h_in[i] = (self.w_in[i] * x + self.b_in[i]).tanh();
         }
-        let mut h = h_in;
-        let mut h_prev = h;
-        let mut gate = [0.5; LATENT_DIM];
-        let mut cand = [0.0; LATENT_DIM];
+        let mut h_states = [[0.0; LATENT_DIM]; MAX_LOOPS as usize + 1];
+        let mut pre_norm = [[0.0; LATENT_DIM]; MAX_LOOPS as usize];
+        let mut rms_inv = [1.0; MAX_LOOPS as usize];
+        let mut gates = [[0.0; LATENT_DIM]; MAX_LOOPS as usize];
+        let mut cands = [[0.0; LATENT_DIM]; MAX_LOOPS as usize];
+        let mut c0_vals = [0.0; MAX_LOOPS as usize];
 
+        h_states[0] = h_in;
         let kf = k as f64;
         let c1 = kf / (MAX_LOOPS as f64);
 
-        for step in 1..=k {
-            h_prev = h;
-            let c0 = (step as f64) / kf;
+        for t in 0..(k as usize) {
+            let h_prev = h_states[t];
+            let c0 = ((t + 1) as f64) / kf;
+            c0_vals[t] = c0;
             let mut next = [0.0; LATENT_DIM];
             for i in 0..LATENT_DIM {
                 let mut acc = self.b_r[i]
@@ -143,16 +229,20 @@ impl ElasticRecurrentRanker {
                 }
                 let z = acc.tanh();
                 let g = sigmoid(self.b_gate[i] + 0.35 * (h_prev[i] * h_in[i]));
-                cand[i] = z;
-                gate[i] = g;
+                cands[t][i] = z;
+                gates[t][i] = g;
                 next[i] = h_prev[i] + g * z;
             }
-            h = rms_norm(next);
+            pre_norm[t] = next;
+            let (normed, inv) = rms_norm_with_inv(next);
+            rms_inv[t] = inv;
+            h_states[t + 1] = normed;
         }
 
+        let h_final = h_states[k as usize];
         let mut raw_out = 0.0;
         for i in 0..LATENT_DIM {
-            raw_out += self.w_out[i] * h[i];
+            raw_out += self.w_out[i] * h_final[i];
         }
         let delta = (raw_out * 0.65).clamp(-2.5, 2.5);
         let safe_delta = if delta.is_finite() { delta } else { 0.0 };
@@ -160,11 +250,16 @@ impl ElasticRecurrentRanker {
         (
             safe_delta,
             LatentTrace {
+                x_clamped,
                 h_in,
-                h_prev,
-                h_final: h,
-                gate,
-                cand,
+                h_states,
+                pre_norm,
+                rms_inv,
+                gates,
+                cands,
+                c0_vals,
+                c1,
+                raw_out,
                 delta: safe_delta,
                 loops: k,
             },
@@ -176,7 +271,80 @@ impl ElasticRecurrentRanker {
         self.forward(features, self.loop_count).0
     }
 
-    /// Pairwise online logistic SGD update through the shared recurrent block & output head.
+    /// Accumulate exact BPTT gradients of `score_delta` (scaled by `d_delta`) across all `k` loops.
+    fn bptt_accumulate(&self, tr: &LatentTrace, d_delta: f64, g: &mut RankerGrads) {
+        let k = tr.loops as usize;
+        // Respect output clamp saturation cleanly.
+        let unclipped = tr.raw_out * 0.65;
+        if !(-2.5..=2.5).contains(&unclipped) {
+            return;
+        }
+        let d_raw = d_delta * 0.65;
+        let h_final = tr.h_states[k];
+        let mut dh = [0.0; LATENT_DIM];
+        for i in 0..LATENT_DIM {
+            g.w_out[i] += d_raw * h_final[i];
+            dh[i] = d_raw * self.w_out[i];
+        }
+
+        let mut dh_in = [0.0; LATENT_DIM];
+        for t in (0..k).rev() {
+            let h_prev = tr.h_states[t];
+            let inv = tr.rms_inv[t];
+            let mut dy = [0.0; LATENT_DIM];
+            let mut y_unclamped = [0.0; LATENT_DIM];
+            let mut dot_dy_y = 0.0;
+            for i in 0..LATENT_DIM {
+                let raw_y = tr.pre_norm[t][i] * inv;
+                y_unclamped[i] = raw_y;
+                if (-3.0..=3.0).contains(&raw_y) {
+                    dy[i] = dh[i];
+                    dot_dy_y += dy[i] * raw_y;
+                }
+            }
+            let mean_dot = dot_dy_y / (LATENT_DIM as f64);
+
+            let mut dh_prev = [0.0; LATENT_DIM];
+            let c0 = tr.c0_vals[t];
+            let c1 = tr.c1;
+            for i in 0..LATENT_DIM {
+                let d_next = inv * (dy[i] - y_unclamped[i] * mean_dot);
+                let z = tr.cands[t][i];
+                let gate = tr.gates[t][i];
+                dh_prev[i] += d_next;
+
+                let dz = d_next * gate * (1.0 - z * z);
+                let dg_pre = d_next * z * gate * (1.0 - gate);
+
+                g.b_r[i] += dz;
+                g.w_rein[i] += dz * tr.h_in[i];
+                dh_in[i] += dz * self.w_rein[i];
+                g.w_c0[i] += dz * c0;
+                g.w_c1[i] += dz * c1;
+
+                g.b_gate[i] += dg_pre;
+                dh_prev[i] += dg_pre * 0.35 * tr.h_in[i];
+                dh_in[i] += dg_pre * 0.35 * h_prev[i];
+
+                let row = &mut g.w_h[i];
+                let w_row = &self.w_h[i];
+                for j in 0..LATENT_DIM {
+                    row[j] += dz * h_prev[j];
+                    dh_prev[j] += dz * w_row[j];
+                }
+            }
+            dh = dh_prev;
+        }
+
+        // Backprop `h_states[0] = h_in = tanh(w_in * x + b_in)` into the input encoder.
+        for i in 0..LATENT_DIM {
+            let d_in = (dh[i] + dh_in[i]) * (1.0 - tr.h_in[i] * tr.h_in[i]);
+            g.w_in[i] += d_in * tr.x_clamped[i];
+            g.b_in[i] += d_in;
+        }
+    }
+
+    /// Pairwise online logistic SGD update using full BPTT across all `k` recurrent loops.
     pub fn train_pair(
         &mut self,
         winner: &[f64; IN_DIM],
@@ -188,38 +356,39 @@ impl ElasticRecurrentRanker {
         let (s_pos, tr_pos) = self.forward(winner, self.loop_count);
         let (s_neg, tr_neg) = self.forward(loser, self.loop_count);
         let margin = (s_pos - s_neg).clamp(-12.0, 12.0);
-        // Gradient of -log(sigmoid(s_pos - s_neg)) = (sigmoid(margin) - 1) -> step magnitude (1 - p)
+        // Gradient of log(sigmoid(s_pos - s_neg)) wrt margin is (1 - sigmoid(margin)).
         let grad = (1.0 - sigmoid(margin)).clamp(0.0, 1.0);
         if grad < 1e-4 {
             return;
         }
+
+        let mut grads = RankerGrads::zeros();
+        self.bptt_accumulate(&tr_pos, grad, &mut grads);
+        self.bptt_accumulate(&tr_neg, -grad, &mut grads);
+
+        let norm = grads.l2_norm();
+        if !norm.is_finite() || norm == 0.0 {
+            return;
+        }
+        const MAX_GRAD_NORM: f64 = 5.0;
+        if norm > MAX_GRAD_NORM {
+            grads.scale(MAX_GRAD_NORM / norm);
+        }
+
         let decay = 1.0 - (safe_lr * l2_reg).clamp(0.0, 0.05);
-        let scale = safe_lr * grad * 0.65;
-
         for i in 0..LATENT_DIM {
-            let dh_pos = self.w_out[i] * scale;
-            let dh_neg = -self.w_out[i] * scale;
-
-            // Update output head O
-            let dw_out = scale * (tr_pos.h_final[i] - tr_neg.h_final[i]);
-            self.w_out[i] = (self.w_out[i] * decay + dw_out).clamp(-2.5, 2.5);
-
-            // Backprop one step into shared recurrent block R_θ
-            let dz_pos = dh_pos * tr_pos.gate[i] * (1.0 - tr_pos.cand[i] * tr_pos.cand[i]);
-            let dz_neg = dh_neg * tr_neg.gate[i] * (1.0 - tr_neg.cand[i] * tr_neg.cand[i]);
-            let dz = dz_pos + dz_neg;
-
-            self.b_r[i] = (self.b_r[i] * decay + dz).clamp(-1.5, 1.5);
-            self.w_rein[i] = (self.w_rein[i] * decay
-                + (dz_pos * tr_pos.h_in[i] + dz_neg * tr_neg.h_in[i]))
-                .clamp(-1.5, 1.5);
-            let dg = dh_pos * tr_pos.cand[i] * tr_pos.gate[i] * (1.0 - tr_pos.gate[i])
-                + dh_neg * tr_neg.cand[i] * tr_neg.gate[i] * (1.0 - tr_neg.gate[i]);
-            self.b_gate[i] = (self.b_gate[i] + dg).clamp(-2.0, 2.0);
-
+            self.w_in[i] = (self.w_in[i] * decay + safe_lr * grads.w_in[i]).clamp(-2.5, 2.5);
+            self.b_in[i] = (self.b_in[i] * decay + safe_lr * grads.b_in[i]).clamp(-1.5, 1.5);
+            self.w_rein[i] =
+                (self.w_rein[i] * decay + safe_lr * grads.w_rein[i]).clamp(-1.5, 1.5);
+            self.w_c0[i] = (self.w_c0[i] * decay + safe_lr * grads.w_c0[i]).clamp(-1.0, 1.0);
+            self.w_c1[i] = (self.w_c1[i] * decay + safe_lr * grads.w_c1[i]).clamp(-1.0, 1.0);
+            self.b_r[i] = (self.b_r[i] * decay + safe_lr * grads.b_r[i]).clamp(-1.5, 1.5);
+            self.b_gate[i] = (self.b_gate[i] + safe_lr * grads.b_gate[i]).clamp(-2.0, 2.0);
+            self.w_out[i] = (self.w_out[i] * decay + safe_lr * grads.w_out[i]).clamp(-2.5, 2.5);
             for j in 0..LATENT_DIM {
-                let dwh = dz_pos * tr_pos.h_prev[j] + dz_neg * tr_neg.h_prev[j];
-                self.w_h[i][j] = (self.w_h[i][j] * decay + dwh).clamp(-1.2, 1.2);
+                self.w_h[i][j] =
+                    (self.w_h[i][j] * decay + safe_lr * grads.w_h[i][j]).clamp(-1.2, 1.2);
             }
         }
         self.updates = self.updates.saturating_add(1);
@@ -315,14 +484,14 @@ fn sigmoid(x: f64) -> f64 {
     }
 }
 
-fn rms_norm(v: [f64; LATENT_DIM]) -> [f64; LATENT_DIM] {
+fn rms_norm_with_inv(v: [f64; LATENT_DIM]) -> ([f64; LATENT_DIM], f64) {
     let mean_sq: f64 = v.iter().map(|x| x * x).sum::<f64>() / (LATENT_DIM as f64);
     let inv = 1.0 / (mean_sq + 1e-6).sqrt();
     let mut out = [0.0; LATENT_DIM];
     for i in 0..LATENT_DIM {
         out[i] = (v[i] * inv).clamp(-3.0, 3.0);
     }
-    out
+    (out, inv)
 }
 
 #[cfg(test)]
@@ -356,5 +525,41 @@ mod tests {
         assert_eq!(restored.loop_count, 3);
         assert_eq!(restored.updates, 25);
         assert!((restored.refine(&good) - model.refine(&good)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bptt_matches_finite_differences_across_all_loop_depths() {
+        let x = [0.7, -0.2, 0.9, 0.3, 0.6, 0.8, -0.4, 0.5, 0.2, 0.9, 0.4, 0.1];
+        let eps = 1e-6;
+        for k in MIN_LOOPS..=MAX_LOOPS {
+            let model = ElasticRecurrentRanker::new();
+            let (_, tr) = model.forward(&x, k);
+            let mut g = RankerGrads::zeros();
+            model.bptt_accumulate(&tr, 1.0, &mut g);
+
+            let check = |name: &str, analytic: f64, mutate: &dyn Fn(&mut ElasticRecurrentRanker, f64)| {
+                let mut plus = model.clone();
+                mutate(&mut plus, eps);
+                let mut minus = model.clone();
+                mutate(&mut minus, -eps);
+                let numeric = (plus.forward(&x, k).0 - minus.forward(&x, k).0) / (2.0 * eps);
+                let diff = (analytic - numeric).abs();
+                let denom = analytic.abs().max(numeric.abs()).max(1e-6);
+                assert!(
+                    diff < 1e-6 || diff / denom < 1e-4,
+                    "k={k} {name}: analytic={analytic:.8} numeric={numeric:.8} diff={diff:.8}"
+                );
+            };
+
+            check("w_in[0]", g.w_in[0], &|m, d| m.w_in[0] += d);
+            check("b_in[3]", g.b_in[3], &|m, d| m.b_in[3] += d);
+            check("w_rein[2]", g.w_rein[2], &|m, d| m.w_rein[2] += d);
+            check("w_c0[4]", g.w_c0[4], &|m, d| m.w_c0[4] += d);
+            check("w_c1[6]", g.w_c1[6], &|m, d| m.w_c1[6] += d);
+            check("b_r[1]", g.b_r[1], &|m, d| m.b_r[1] += d);
+            check("b_gate[5]", g.b_gate[5], &|m, d| m.b_gate[5] += d);
+            check("w_out[7]", g.w_out[7], &|m, d| m.w_out[7] += d);
+            check("w_h[2][5]", g.w_h[2][5], &|m, d| m.w_h[2][5] += d);
+        }
     }
 }

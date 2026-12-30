@@ -510,6 +510,45 @@ fn ingest_live_results_preserves_existing_anchors() {
     assert!(resp.hits.iter().any(|h| h.url == "https://example.org/fresh-guide"));
 }
 
+#[test]
+fn wal_replays_upsert_doc_and_compacts_cleanly() {
+    let state_path = std::env::temp_dir().join(format!("cairn_upsert_wal_{}.state", std::process::id()));
+    let _ = std::fs::remove_file(&state_path);
+    let _ = cairn_search::wal::clear_wal(&state_path);
+
+    let mut engine = CairnEngine::new(Some(state_path.clone()));
+    engine.save().unwrap();
+    assert_eq!(engine.wal_bytes(), 0);
+
+    let live = vec![cairn_search::LiveSearchResult {
+        url: "https://example.org/wal-upsert-demo".to_string(),
+        title: "Durable UpsertDoc Demo".to_string(),
+        snippet: "Incremental document writes avoid rewriting full snapshots.".to_string(),
+        source: "ddg",
+    }];
+    assert_eq!(engine.ingest_live_results(&live), 1);
+    assert!(engine.wal_bytes() > 0, "ingest_live_results should append UpsertDoc WAL");
+
+    // Reopen without calling save(): the live doc must survive purely via WAL replay.
+    let mut reopened = CairnEngine::open(&state_path).expect("reopen with UpsertDoc WAL");
+    let resp = reopened.search("durable upsertdoc", 5, true);
+    assert!(
+        resp.hits.iter().any(|h| h.url == "https://example.org/wal-upsert-demo"),
+        "UpsertDoc WAL entry must be searchable after reopen"
+    );
+
+    let reclaimed = reopened.compact().expect("compact after UpsertDoc WAL");
+    assert!(reclaimed > 0);
+    assert_eq!(reopened.wal_bytes(), 0);
+
+    let mut post_compact = CairnEngine::open(&state_path).expect("reopen after compaction");
+    let resp2 = post_compact.search("durable upsertdoc", 5, true);
+    assert!(resp2.hits.iter().any(|h| h.url == "https://example.org/wal-upsert-demo"));
+
+    let _ = std::fs::remove_file(&state_path);
+    let _ = cairn_search::wal::clear_wal(&state_path);
+}
+
 fn send_raw_http(port: u16, request: &str) -> String {
     send_raw_http_full(port, request).2
 }

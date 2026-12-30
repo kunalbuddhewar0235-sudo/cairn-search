@@ -16,6 +16,9 @@ const WAL_MAGIC: &[u8; 5] = b"CWAL1";
 const OP_CLICK: u8 = 1;
 const OP_RATE: u8 = 2;
 const OP_RESET_LEARNING: u8 = 3;
+const OP_UPSERT_DOC: u8 = 4;
+const MAX_WAL_RECORD_BYTES: usize = 128 * 1024;
+const MAX_WAL_STRING_BYTES: usize = 64 * 1024;
 
 /// Compact durable mutation record appended to `<state>.wal`.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +34,15 @@ pub enum WalOp {
         rating: i32,
     },
     ResetLearning,
+    UpsertDoc {
+        url: String,
+        title: String,
+        description: String,
+        headings: String,
+        body: String,
+        fetched_at: u64,
+        depth: u8,
+    },
 }
 
 /// Derive the companion WAL file path for a base state snapshot path.
@@ -40,13 +52,45 @@ pub fn wal_path_for(state_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+fn write_wal_str(out: &mut Vec<u8>, s: &str) {
+    let truncated = truncate_utf8(s, MAX_WAL_STRING_BYTES);
+    let bytes = truncated.as_bytes();
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn read_wal_str(payload: &[u8], pos: &mut usize) -> Option<String> {
+    if *pos + 4 > payload.len() {
+        return None;
+    }
+    let len = u32::from_le_bytes(payload[*pos..*pos + 4].try_into().ok()?) as usize;
+    *pos += 4;
+    if len > MAX_WAL_STRING_BYTES || *pos + len > payload.len() {
+        return None;
+    }
+    let s = std::str::from_utf8(&payload[*pos..*pos + len]).ok()?.to_string();
+    *pos += len;
+    Some(s)
+}
+
 /// Append a single checksummed record to the WAL file.
 pub fn append_wal(state_path: &Path, op: &WalOp) -> Result<(), String> {
     let path = wal_path_for(state_path);
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create WAL dir: {e}"))?;
     }
-    let mut payload = Vec::with_capacity(32);
+    let mut payload = Vec::with_capacity(64);
     match op {
         WalOp::Click {
             query_id,
@@ -76,6 +120,27 @@ pub fn append_wal(state_path: &Path, op: &WalOp) -> Result<(), String> {
         }
         WalOp::ResetLearning => {
             payload.push(OP_RESET_LEARNING);
+        }
+        WalOp::UpsertDoc {
+            url,
+            title,
+            description,
+            headings,
+            body,
+            fetched_at,
+            depth,
+        } => {
+            payload.push(OP_UPSERT_DOC);
+            write_wal_str(&mut payload, url);
+            write_wal_str(&mut payload, title);
+            write_wal_str(&mut payload, description);
+            write_wal_str(&mut payload, headings);
+            write_wal_str(&mut payload, body);
+            payload.extend_from_slice(&fetched_at.to_le_bytes());
+            payload.push(*depth);
+            if payload.len() > MAX_WAL_RECORD_BYTES {
+                return Err("WAL UpsertDoc record exceeds 128 KB limit".to_string());
+            }
         }
     }
     let checksum = fnv1a_64(&payload);
@@ -120,7 +185,7 @@ pub fn read_wal(state_path: &Path) -> Vec<WalOp> {
     while pos + 4 <= bytes.len() {
         let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 4;
-        if len == 0 || len > 1024 || pos + len + 8 > bytes.len() {
+        if len == 0 || len > MAX_WAL_RECORD_BYTES || pos + len + 8 > bytes.len() {
             break;
         }
         let payload = &bytes[pos..pos + len];
@@ -190,6 +255,28 @@ fn decode_op(payload: &[u8]) -> Option<WalOp> {
             })
         }
         OP_RESET_LEARNING if payload.len() == 1 => Some(WalOp::ResetLearning),
+        OP_UPSERT_DOC => {
+            let mut pos = 1;
+            let url = read_wal_str(payload, &mut pos)?;
+            let title = read_wal_str(payload, &mut pos)?;
+            let description = read_wal_str(payload, &mut pos)?;
+            let headings = read_wal_str(payload, &mut pos)?;
+            let body = read_wal_str(payload, &mut pos)?;
+            if pos + 9 != payload.len() {
+                return None;
+            }
+            let fetched_at = u64::from_le_bytes(payload[pos..pos + 8].try_into().ok()?);
+            let depth = payload[pos + 8];
+            Some(WalOp::UpsertDoc {
+                url,
+                title,
+                description,
+                headings,
+                body,
+                fetched_at,
+                depth,
+            })
+        }
         _ => None,
     }
 }
@@ -221,19 +308,44 @@ mod tests {
             },
         )
         .unwrap();
+        append_wal(
+            &base,
+            &WalOp::UpsertDoc {
+                url: "https://example.org/rust-wal".to_string(),
+                title: "Rust WAL".to_string(),
+                description: "Append-only log".to_string(),
+                headings: "Rust WAL".to_string(),
+                body: "Rust WAL handles durable incremental upserts.".to_string(),
+                fetched_at: 1_700_000_000,
+                depth: 1,
+            },
+        )
+        .unwrap();
 
         // Simulate torn write at tail
         let mut f = OpenOptions::new().append(true).open(wal_path_for(&base)).unwrap();
         f.write_all(&[99, 0, 0, 0, 1, 2, 3]).unwrap();
 
         let replayed = read_wal(&base);
-        assert_eq!(replayed.len(), 2);
+        assert_eq!(replayed.len(), 3);
         assert_eq!(
             replayed[0],
             WalOp::Click {
                 query_id: 7,
                 doc_id: 3,
                 dwell_secs: 24.5
+            }
+        );
+        assert_eq!(
+            replayed[2],
+            WalOp::UpsertDoc {
+                url: "https://example.org/rust-wal".to_string(),
+                title: "Rust WAL".to_string(),
+                description: "Append-only log".to_string(),
+                headings: "Rust WAL".to_string(),
+                body: "Rust WAL handles durable incremental upserts.".to_string(),
+                fetched_at: 1_700_000_000,
+                depth: 1,
             }
         );
         let _ = clear_wal(&base);

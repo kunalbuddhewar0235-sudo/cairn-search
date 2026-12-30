@@ -280,6 +280,7 @@ pub struct SearchIndex {
     pub doc_key_stems: HashMap<DocId, Vec<String>>,
     doc_raw_terms: HashMap<DocId, Vec<String>>,
     doc_stem_surfaces: HashMap<DocId, Vec<(String, String)>>,
+    cached_max_pr: f64,
     pub avg_lens: AvgFieldLens,
 }
 
@@ -485,8 +486,10 @@ impl SearchIndex {
                 }
             }
         }
+        self.doc_key_stems.remove(&doc_id);
         if let Some(pairs) = self.doc_stem_surfaces.remove(&doc_id) {
             for (stem, raw) in pairs {
+                let mut remove_stem = false;
                 if let Some(map) = self.stem_surfaces.get_mut(&stem) {
                     if let Some(cnt) = map.get_mut(&raw) {
                         *cnt = cnt.saturating_sub(1);
@@ -495,16 +498,27 @@ impl SearchIndex {
                         }
                     }
                     if map.is_empty() {
-                        self.stem_surfaces.remove(&stem);
+                        remove_stem = true;
                     }
                 }
+                if remove_stem {
+                    self.stem_surfaces.remove(&stem);
+                }
+                let mut remove_posting = false;
+                if let Some(map) = self.postings.get_mut(&stem) {
+                    map.remove(&doc_id);
+                    remove_posting = map.is_empty();
+                }
+                if remove_posting {
+                    self.postings.remove(&stem);
+                }
             }
+        } else {
+            self.postings.retain(|_, map| {
+                map.remove(&doc_id);
+                !map.is_empty()
+            });
         }
-        self.doc_key_stems.remove(&doc_id);
-        self.postings.retain(|_, map| {
-            map.remove(&doc_id);
-            !map.is_empty()
-        });
     }
 
     fn index_document_fields(&mut self, doc_id: DocId) {
@@ -702,11 +716,27 @@ impl SearchIndex {
             }
         }
 
+        let mut max_pr = 1.0_f64;
         for (idx, &id) in ids.iter().enumerate() {
             if let Some(doc) = self.docs.get_mut(&id) {
                 doc.pagerank = rank[idx] * n as f64;
+                if doc.pagerank > max_pr {
+                    max_pr = doc.pagerank;
+                }
             }
         }
+        self.cached_max_pr = max_pr;
+    }
+
+    /// Recompute cached max PageRank after loading raw docs without re-running power iteration.
+    pub fn refresh_max_pr(&mut self) {
+        let mut max_pr = 1.0_f64;
+        for d in self.docs.values() {
+            if d.pagerank > max_pr {
+                max_pr = d.pagerank;
+            }
+        }
+        self.cached_max_pr = max_pr;
     }
 
     pub fn retrieve_candidates(
@@ -715,6 +745,14 @@ impl SearchIndex {
         expanded_stems: &[(String, f64)],
     ) -> Vec<CandidateMatch> {
         let parsed = ParsedQuery::parse(query);
+        self.retrieve_candidates_parsed(&parsed, expanded_stems)
+    }
+
+    pub fn retrieve_candidates_parsed(
+        &self,
+        parsed: &ParsedQuery,
+        expanded_stems: &[(String, f64)],
+    ) -> Vec<CandidateMatch> {
         if self.docs.is_empty()
             || (parsed.positive_stems.is_empty()
                 && parsed.prefix_terms.is_empty()
@@ -740,12 +778,14 @@ impl SearchIndex {
         let w_url = 1.8_f64;
         let w_body = 1.0_f64;
 
-        let mut max_pr = 1.0_f64;
-        for d in self.docs.values() {
-            if d.pagerank > max_pr {
-                max_pr = d.pagerank;
-            }
-        }
+        let max_pr = if self.cached_max_pr >= 1.0 {
+            self.cached_max_pr
+        } else {
+            self.docs
+                .values()
+                .map(|d| d.pagerank)
+                .fold(1.0_f64, f64::max)
+        };
 
         // Expand `prefix*` wildcards via the BK-tree/trigram index.
         let mut search_stems = parsed.positive_stems.clone();
@@ -760,7 +800,7 @@ impl SearchIndex {
         }
 
         #[derive(Default)]
-        struct Acc {
+        struct Acc<'a> {
             bm25f_orig: f64,
             bm25f_exp: f64,
             title_hits: usize,
@@ -769,16 +809,22 @@ impl SearchIndex {
             expanded_hits: usize,
             orig_terms: Vec<String>,
             exp_terms: Vec<String>,
-            title_pos_sets: Vec<Vec<u16>>,
-            body_pos_sets: Vec<Vec<u16>>,
+            title_pos_sets: Vec<&'a [u16]>,
+            body_pos_sets: Vec<&'a [u16]>,
         }
 
-        let mut accs: HashMap<DocId, Acc> = HashMap::new();
+        let mut est_cap = 0usize;
+        for stem in &search_stems {
+            if let Some(m) = self.postings.get(stem) {
+                est_cap = est_cap.max(m.len());
+            }
+        }
+        let mut accs: HashMap<DocId, Acc<'_>> = HashMap::with_capacity(est_cap);
 
         if parsed.has_filters_only() {
             // Pure operator query (e.g., `site:docs.example` or `filetype:html`).
             for (&doc_id, doc) in &self.docs {
-                if !excluded_docs.contains(&doc_id) && doc_matches_filters(doc, &parsed) {
+                if !excluded_docs.contains(&doc_id) && doc_matches_filters(doc, parsed) {
                     accs.insert(doc_id, Acc::default());
                 }
             }
@@ -797,7 +843,7 @@ impl SearchIndex {
                     let Some(doc) = self.docs.get(&doc_id) else {
                         continue;
                     };
-                    if !doc_matches_filters(doc, &parsed) {
+                    if !doc_matches_filters(doc, parsed) {
                         continue;
                     }
                     let pseudo_tf = bm25f_pseudo_tf(
@@ -823,10 +869,10 @@ impl SearchIndex {
                         acc.anchor_hits += 1;
                     }
                     if !posting.title_positions.is_empty() {
-                        acc.title_pos_sets.push(posting.title_positions.clone());
+                        acc.title_pos_sets.push(&posting.title_positions);
                     }
                     if !posting.body_positions.is_empty() {
-                        acc.body_pos_sets.push(posting.body_positions.clone());
+                        acc.body_pos_sets.push(&posting.body_positions);
                     }
                 }
             }
@@ -1067,7 +1113,7 @@ fn bm25f_pseudo_tf(
         + w_body * norm(p.tf_body as f64, doc.body_len as f64, avg.body, 0.75)
 }
 
-fn proximity_score(pos_sets: &[Vec<u16>]) -> f64 {
+fn proximity_score(pos_sets: &[&[u16]]) -> f64 {
     if pos_sets.len() < 2 {
         return 0.0;
     }
@@ -1076,8 +1122,8 @@ fn proximity_score(pos_sets: &[Vec<u16>]) -> f64 {
     for i in 0..pos_sets.len() - 1 {
         let mut best_gap = u16::MAX;
         let mut exact_order = false;
-        for &a in &pos_sets[i] {
-            for &b in &pos_sets[i + 1] {
+        for &a in pos_sets[i] {
+            for &b in pos_sets[i + 1] {
                 if b > a && b - a < best_gap {
                     best_gap = b - a;
                     exact_order = true;

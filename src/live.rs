@@ -12,7 +12,8 @@
 //! and ingested into Cairn's local BM25F + PageRank index so future queries improve over time.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,23 @@ use crate::url::{percent_decode, ParsedUrl};
 const LIVE_TOTAL_DEADLINE: Duration = Duration::from_millis(4000);
 const LIVE_PROVIDER_TIMEOUT: Duration = Duration::from_millis(2800);
 const LIVE_GRACE_WINDOW: Duration = Duration::from_millis(550);
+const LIVE_WORKER_THREADS: usize = 6;
+const PROVIDER_CACHE_MAX_ENTRIES: usize = 64;
+const PROVIDER_CACHE_TTL: Duration = Duration::from_secs(300);
+
+type ProviderCacheMap = HashMap<String, (Instant, Vec<LiveSearchResult>)>;
+
+fn provider_cache() -> &'static Mutex<ProviderCacheMap> {
+    static CACHE: OnceLock<Mutex<ProviderCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Clear the in-memory live provider response cache (used for tests or explicit refresh).
+pub fn clear_live_provider_cache() {
+    if let Ok(mut guard) = provider_cache().lock() {
+        guard.clear();
+    }
+}
 
 /// Single live web search result ready for display and automatic local indexing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,9 +65,26 @@ struct SearchJob {
 /// Query public web & knowledge sources concurrently under a tight shared deadline (`4.0 s`),
 /// filtering out off-topic hits and reranking merged candidates for precision and diversity.
 pub fn live_keyword_search(query: &str, limit: usize) -> Vec<LiveSearchResult> {
+    let cancel = AtomicBool::new(false);
+    live_keyword_search_cancellable(query, limit, &cancel)
+}
+
+/// Cancellable, bounded-pool live search with query-keyed TTL caching.
+pub fn live_keyword_search_cancellable(
+    query: &str,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Vec<LiveSearchResult> {
     let trimmed = query.trim();
-    if trimmed.is_empty() || limit == 0 {
+    if trimmed.is_empty() || limit == 0 || cancel.load(Ordering::Acquire) {
         return Vec::new();
+    }
+    let cache_key = format!("{}|{limit}", trimmed.to_ascii_lowercase());
+    if let Ok(guard) = provider_cache().lock()
+        && let Some((ts, cached)) = guard.get(&cache_key)
+        && ts.elapsed() < PROVIDER_CACHE_TTL
+    {
+        return cached.clone();
     }
     let encoded = percent_encode_component(trimmed);
     let core_terms = extract_core_terms(trimmed);
@@ -72,7 +107,7 @@ pub fn live_keyword_search(query: &str, limit: usize) -> Vec<LiveSearchResult> {
         block_private_ips: true,
     };
     let api_cfg = HttpConfig {
-        user_agent: "CairnSearch/0.6 (+https://github.com/kunalbuddhewar0235-sudo/cairn-search)"
+        user_agent: "CairnSearch/0.7 (+https://github.com/kunalbuddhewar0235-sudo/cairn-search)"
             .to_string(),
         ..web_cfg.clone()
     };
@@ -176,11 +211,27 @@ pub fn live_keyword_search(query: &str, limit: usize) -> Vec<LiveSearchResult> {
         });
     }
 
+    // Pop highest-priority jobs first from the shared queue using a bounded worker pool.
+    jobs.reverse();
     let total_jobs = jobs.len();
+    let worker_count = total_jobs.min(LIVE_WORKER_THREADS);
+    let queue = Arc::new(Mutex::new(jobs));
+    let done_flag = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<(u8, bool, Vec<LiveSearchResult>)>();
-    for job in jobs {
+
+    for _ in 0..worker_count {
+        let q = Arc::clone(&queue);
         let tx = tx.clone();
-        thread::spawn(move || {
+        let done = Arc::clone(&done_flag);
+        thread::spawn(move || loop {
+            if done.load(Ordering::Acquire) {
+                break;
+            }
+            let next_job = q.lock().ok().and_then(|mut g| g.pop());
+            let Some(job) = next_job else { break };
+            if done.load(Ordering::Acquire) {
+                break;
+            }
             let parsed = match fetch_url(&job.url, &job.cfg) {
                 Ok(resp) if resp.status == 200 => {
                     let body = resp.text_lossy();
@@ -200,7 +251,9 @@ pub fn live_keyword_search(query: &str, limit: usize) -> Vec<LiveSearchResult> {
                 }
                 _ => Vec::new(),
             };
-            let _ = tx.send((job.prio, job.is_primary_web, parsed));
+            if tx.send((job.prio, job.is_primary_web, parsed)).is_err() {
+                break;
+            }
         });
     }
     drop(tx);
@@ -212,12 +265,18 @@ pub fn live_keyword_search(query: &str, limit: usize) -> Vec<LiveSearchResult> {
     let mut total_relevant = 0usize;
 
     while received < total_jobs {
+        if cancel.load(Ordering::Acquire) {
+            done_flag.store(true, Ordering::Release);
+            return Vec::new();
+        }
         let now = Instant::now();
         let active_deadline = grace_deadline.map_or(deadline, |g| g.min(deadline));
         if now >= active_deadline {
             break;
         }
-        let wait = active_deadline.saturating_duration_since(now);
+        let wait = active_deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(120));
         match rx.recv_timeout(wait) {
             Ok((_prio, is_primary_web, items)) => {
                 let relevant_in_batch = items
@@ -233,11 +292,26 @@ pub fn live_keyword_search(query: &str, limit: usize) -> Vec<LiveSearchResult> {
                 }
                 received += 1;
             }
-            Err(_) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    done_flag.store(true, Ordering::Release);
 
-    rank_and_merge_results(trimmed, buckets, limit, is_tech, is_web_dev)
+    let ranked = rank_and_merge_results(trimmed, buckets, limit, is_tech, is_web_dev);
+    if !ranked.is_empty()
+        && let Ok(mut guard) = provider_cache().lock()
+    {
+        if guard.len() >= PROVIDER_CACHE_MAX_ENTRIES {
+            let now_i = Instant::now();
+            guard.retain(|_, (ts, _)| now_i.duration_since(*ts) < PROVIDER_CACHE_TTL);
+            if guard.len() >= PROVIDER_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(cache_key, (Instant::now(), ranked.clone()));
+    }
+    ranked
 }
 
 fn fetch_url(raw: &str, cfg: &HttpConfig) -> Result<crate::http_client::HttpResponse, String> {

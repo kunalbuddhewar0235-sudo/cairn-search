@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::crawler::{self, CrawlConfig, CrawlReport, CrawledPage};
 use crate::html::build_snippet;
@@ -22,6 +23,7 @@ use crate::text::{fnv1a_64, unique_stems};
 use crate::wal::{append_wal, clear_wal, inspect_wal, read_wal, wal_size_bytes, WalOp};
 
 const MAX_RETRIEVAL_CACHE: usize = 256;
+const MAX_QUERY_CACHE: usize = 256;
 const MAX_LIVE_CACHE_QUERIES: usize = 128;
 const MAX_LIVE_RESULTS_PER_QUERY: usize = 24;
 const LIVE_CACHE_TTL_SECS: u64 = 1800; // 30 minutes
@@ -36,22 +38,26 @@ pub fn live_doc_id(url: &str) -> DocId {
 /// Build a canonical, query-isolated cache key preserving operators, phrases, and exclusions.
 pub fn normalized_query_cache_key(query: &str) -> String {
     let parsed = ParsedQuery::parse(query);
-    let mut pos = parsed.positive_stems;
-    pos.sort();
-    let mut neg = parsed.excluded_stems;
-    neg.sort();
-    let mut phrases: Vec<String> = parsed.phrases.into_iter().map(|p| p.join(" ")).collect();
-    phrases.sort();
-    let mut sites = parsed.site_filters;
-    sites.sort();
-    let mut inurl = parsed.inurl_filters;
-    inurl.sort();
-    let mut intitle = parsed.intitle_filters;
-    intitle.sort();
-    let mut fts = parsed.filetype_filters;
-    fts.sort();
-    let mut pfx = parsed.prefix_terms;
-    pfx.sort();
+    normalized_query_cache_key_parsed(&parsed)
+}
+
+pub fn normalized_query_cache_key_parsed(parsed: &ParsedQuery) -> String {
+    let mut pos: Vec<&str> = parsed.positive_stems.iter().map(String::as_str).collect();
+    pos.sort_unstable();
+    let mut neg: Vec<&str> = parsed.excluded_stems.iter().map(String::as_str).collect();
+    neg.sort_unstable();
+    let mut phrases: Vec<String> = parsed.phrases.iter().map(|p| p.join(" ")).collect();
+    phrases.sort_unstable();
+    let mut sites: Vec<&str> = parsed.site_filters.iter().map(String::as_str).collect();
+    sites.sort_unstable();
+    let mut inurl: Vec<&str> = parsed.inurl_filters.iter().map(String::as_str).collect();
+    inurl.sort_unstable();
+    let mut intitle: Vec<&str> = parsed.intitle_filters.iter().map(String::as_str).collect();
+    intitle.sort_unstable();
+    let mut fts: Vec<&str> = parsed.filetype_filters.iter().map(String::as_str).collect();
+    fts.sort_unstable();
+    let mut pfx: Vec<&str> = parsed.prefix_terms.iter().map(String::as_str).collect();
+    pfx.sort_unstable();
     format!(
         "p=[{}]|n=[{}]|ph=[{}]|s=[{}]|u=[{}]|t=[{}]|f=[{}]|x=[{}]",
         pos.join(","),
@@ -277,7 +283,8 @@ pub struct CairnEngine {
     pub learner: LearningEngine,
     pub state_path: Option<PathBuf>,
     pub live_cache: LiveResultCache,
-    retrieval_cache: HashMap<String, Vec<CandidateMatch>>,
+    retrieval_cache: HashMap<String, Arc<Vec<CandidateMatch>>>,
+    query_cache: HashMap<String, Arc<(ParsedQuery, String, String)>>,
 }
 
 impl Default for CairnEngine {
@@ -294,6 +301,7 @@ impl CairnEngine {
             state_path,
             live_cache: LiveResultCache::new(MAX_LIVE_CACHE_QUERIES, LIVE_CACHE_TTL_SECS),
             retrieval_cache: HashMap::new(),
+            query_cache: HashMap::new(),
         }
     }
 
@@ -404,6 +412,8 @@ impl CairnEngine {
         }
         if docs_dirty {
             index.finalize_incremental();
+        } else {
+            index.refresh_max_pr();
         }
         let _ = learner.validate_or_rollback_weights();
 
@@ -413,6 +423,7 @@ impl CairnEngine {
             state_path: Some(path),
             live_cache: LiveResultCache::new(MAX_LIVE_CACHE_QUERIES, LIVE_CACHE_TTL_SECS),
             retrieval_cache: HashMap::new(),
+            query_cache: HashMap::new(),
         })
     }
 
@@ -500,7 +511,18 @@ impl CairnEngine {
     /// Assess whether local crawled results confidently answer `query` or live search is needed.
     pub fn evaluate_live_need(&self, query: &str, resp: &SearchResponse) -> LiveDecision {
         let parsed = ParsedQuery::parse(query);
-        if resp.instant_answer.is_some() || parsed.has_filters_only() || parsed.positive_stems.is_empty() {
+        self.evaluate_live_need_parsed(&parsed, resp)
+    }
+
+    pub fn evaluate_live_need_parsed(
+        &self,
+        parsed: &ParsedQuery,
+        resp: &SearchResponse,
+    ) -> LiveDecision {
+        if resp.instant_answer.is_some()
+            || parsed.has_filters_only()
+            || parsed.positive_stems.is_empty()
+        {
             return LiveDecision {
                 needs_live: false,
                 confidence: 1.0,
@@ -599,41 +621,68 @@ impl CairnEngine {
     ) -> SearchResponse {
         let trimmed = query.trim();
         let instant_answer = compute_instant_answer(trimmed);
-        let parsed_q = ParsedQuery::parse(trimmed);
-        let q_stems = parsed_q.positive_stems.clone();
-        let query_key = normalized_query_cache_key(trimmed);
-        let sig = if q_stems.is_empty() {
-            String::new()
+        let q_analysis = if let Some(cached) = self.query_cache.get(trimmed) {
+            Arc::clone(cached)
         } else {
-            let mut sorted = q_stems.clone();
-            sorted.sort();
-            sorted.join(" ")
+            let parsed = ParsedQuery::parse(trimmed);
+            let qkey = normalized_query_cache_key_parsed(&parsed);
+            let qsig = if parsed.positive_stems.is_empty() {
+                String::new()
+            } else {
+                let mut sorted: Vec<&str> =
+                    parsed.positive_stems.iter().map(String::as_str).collect();
+                sorted.sort_unstable();
+                sorted.join(" ")
+            };
+            let entry = Arc::new((parsed, qkey, qsig));
+            if self.query_cache.len() >= MAX_QUERY_CACHE {
+                self.query_cache.clear();
+            }
+            self.query_cache
+                .insert(trimmed.to_string(), Arc::clone(&entry));
+            entry
         };
+        let parsed_q = &q_analysis.0;
+        let query_key = q_analysis.1.clone();
+        let sig = q_analysis.2.as_str();
+        let q_stems = &parsed_q.positive_stems;
         let now = unix_now();
 
         let expanded_terms = if adapt && !q_stems.is_empty() {
-            self.learner.expanded_terms(&q_stems.join(" "), 5)
+            self.learner.expanded_terms(sig, 5)
         } else {
             Vec::new()
         };
 
-        let cache_key = format!(
-            "{query_key}|{:?}",
-            expanded_terms
-                .iter()
-                .map(|(t, w)| (t.as_str(), (*w * 100.0) as i32))
-                .collect::<Vec<_>>()
-        );
-        let candidates = if let Some(cached) = self.retrieval_cache.get(&cache_key) {
-            cached.clone()
+        let cache_key = if expanded_terms.is_empty() {
+            query_key.clone()
         } else {
-            let computed = self.index.retrieve_candidates(trimmed, &expanded_terms);
-            if self.retrieval_cache.len() >= MAX_RETRIEVAL_CACHE {
-                self.retrieval_cache.clear();
+            let mut key = String::with_capacity(query_key.len() + expanded_terms.len() * 14);
+            key.push_str(&query_key);
+            key.push('|');
+            for (t, w) in &expanded_terms {
+                key.push_str(t);
+                key.push(':');
+                key.push_str(&((*w * 100.0) as i32).to_string());
+                key.push(',');
             }
-            self.retrieval_cache.insert(cache_key, computed.clone());
-            computed
+            key
         };
+        let candidates: Arc<Vec<CandidateMatch>> =
+            if let Some(cached) = self.retrieval_cache.get(&cache_key) {
+                Arc::clone(cached)
+            } else {
+                let computed = Arc::new(
+                    self.index
+                        .retrieve_candidates_parsed(parsed_q, &expanded_terms),
+                );
+                if self.retrieval_cache.len() >= MAX_RETRIEVAL_CACHE {
+                    self.retrieval_cache.clear();
+                }
+                self.retrieval_cache
+                    .insert(cache_key, Arc::clone(&computed));
+                computed
+            };
 
         let weights = if adapt {
             self.learner.weights
@@ -648,12 +697,12 @@ impl CairnEngine {
             f64,
             RankFeatures,
             [f64; NUM_FEATURES],
-            CandidateMatch,
-            Option<CachedLiveHit>,
+            Option<usize>,
+            Option<(CandidateMatch, CachedLiveHit)>,
         )> = Vec::with_capacity(candidates.len() + 16);
 
-        let mut seen_urls: HashSet<String> = HashSet::new();
-        for cand in candidates {
+        let mut seen_urls: HashSet<String> = HashSet::with_capacity(candidates.len());
+        for (cand_idx, cand) in candidates.iter().enumerate() {
             let Some(doc) = self.index.docs.get(&cand.doc_id) else {
                 continue;
             };
@@ -665,7 +714,7 @@ impl CairnEngine {
                 .unwrap_or(&[]);
             let (ctr, global_q, dwell_q, recency, semantic, explore) = if adapt {
                 self.learner
-                    .learned_features(&sig, &q_stems, cand.doc_id, key_stems, doc.fetched_at, now)
+                    .learned_features(sig, q_stems, cand.doc_id, key_stems, doc.fetched_at, now)
             } else {
                 let age_days = now.saturating_sub(doc.fetched_at) as f64 / 86_400.0;
                 (0.12, 0.0, 0.0, (-age_days / 45.0).exp(), 0.0, 0.0)
@@ -702,7 +751,7 @@ impl CairnEngine {
             };
             total_score += rec_delta;
             seen_urls.insert(doc.url.trim().trim_end_matches('/').to_ascii_lowercase());
-            scored.push((total_score, rec_delta, features, contributions, cand, None));
+            scored.push((total_score, rec_delta, features, contributions, Some(cand_idx), None));
         }
 
         // Merge ONLY temporary live hits belonging to THIS exact normalized query key.
@@ -722,11 +771,9 @@ impl CairnEngine {
                     .filter(|s| body_stems.contains(*s))
                     .cloned()
                     .collect();
-                // Reject any live hit missing all original stems unless single-term / filter query.
                 if !q_stems.is_empty() && orig_matched.is_empty() {
                     continue;
                 }
-                // Respect -exclude operators strictly on live hits too.
                 if parsed_q
                     .excluded_stems
                     .iter()
@@ -747,8 +794,8 @@ impl CairnEngine {
                     .clamp(0.05, 0.96);
                 let (ctr, global_q, dwell_q, recency, semantic, explore) = if adapt {
                     self.learner.learned_features(
-                        &sig,
-                        &q_stems,
+                        sig,
+                        q_stems,
                         lh.doc_id,
                         &lh.key_stems,
                         lh.fetched_at,
@@ -804,30 +851,45 @@ impl CairnEngine {
                     original_terms_matched: orig_matched,
                     expanded_terms_matched: Vec::new(),
                 };
-                scored.push((total_score, rec_delta, features, contributions, cand, Some(lh)));
+                scored.push((
+                    total_score,
+                    rec_delta,
+                    features,
+                    contributions,
+                    None,
+                    Some((cand, lh)),
+                ));
             }
         }
 
         let total_matches = scored.len();
 
         // Bounded elastic latent refinement pass (`k >= 2`): gated by original query coverage
-        // so unrelated pages never get amplified.
+        // using borrowed `&str` stems so zero concept strings are cloned.
         if adapt && loops >= 2 && scored.len() > 2 {
-            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let mut concept_counts: HashMap<String, usize> = HashMap::new();
-            for item in scored.iter().take(3) {
-                if item.4.query_coverage < 0.5 {
+            let top_k = scored.len().min(3);
+            scored.select_nth_unstable_by(top_k - 1, |a, b| b.0.total_cmp(&a.0));
+            let mut concept_counts: HashMap<&str, usize> = HashMap::with_capacity(24);
+            for item in scored.iter().take(top_k) {
+                let (doc_id, cov) = if let Some(ci) = item.4 {
+                    (candidates[ci].doc_id, candidates[ci].query_coverage)
+                } else if let Some((c, _)) = &item.5 {
+                    (c.doc_id, c.query_coverage)
+                } else {
+                    continue;
+                };
+                if cov < 0.5 {
                     continue;
                 }
                 let ks = item
                     .5
                     .as_ref()
-                    .map(|l| l.key_stems.as_slice())
-                    .or_else(|| self.index.doc_key_stems.get(&item.4.doc_id).map(Vec::as_slice));
+                    .map(|(_, l)| l.key_stems.as_slice())
+                    .or_else(|| self.index.doc_key_stems.get(&doc_id).map(Vec::as_slice));
                 if let Some(stems) = ks {
                     for s in stems.iter().take(8) {
-                        if !q_stems.contains(s) {
-                            *concept_counts.entry(s.clone()).or_insert(0) += 1;
+                        if !q_stems.iter().any(|qs| qs == s) {
+                            *concept_counts.entry(s.as_str()).or_insert(0) += 1;
                         }
                     }
                 }
@@ -835,27 +897,32 @@ impl CairnEngine {
             let centroid: Vec<String> = concept_counts
                 .into_iter()
                 .filter(|(_, c)| *c >= 2)
-                .map(|(s, _)| s)
+                .map(|(s, _)| s.to_string())
                 .take(4)
                 .collect();
             if !centroid.is_empty() {
                 let loop_gain = (0.03 * (loops.saturating_sub(1) as f64)).min(0.10);
+                let inv_c = 1.0 / centroid.len() as f64;
                 for item in &mut scored {
+                    let (doc_id, cov) = if let Some(ci) = item.4 {
+                        (candidates[ci].doc_id, candidates[ci].query_coverage)
+                    } else if let Some((c, _)) = &item.5 {
+                        (c.doc_id, c.query_coverage)
+                    } else {
+                        continue;
+                    };
                     let ks = item
                         .5
                         .as_ref()
-                        .map(|l| l.key_stems.as_slice())
-                        .or_else(|| self.index.doc_key_stems.get(&item.4.doc_id).map(Vec::as_slice));
+                        .map(|(_, l)| l.key_stems.as_slice())
+                        .or_else(|| self.index.doc_key_stems.get(&doc_id).map(Vec::as_slice));
                     if let Some(stems) = ks {
                         let overlap = centroid
                             .iter()
                             .filter(|c| stems.iter().any(|s| s == *c))
                             .count();
                         if overlap > 0 {
-                            let boost = (loop_gain
-                                * (overlap as f64 / centroid.len() as f64)
-                                * item.4.query_coverage)
-                                .min(0.12);
+                            let boost = (loop_gain * (overlap as f64 * inv_c) * cov).min(0.12);
                             item.0 += boost;
                             item.1 += boost;
                         }
@@ -873,7 +940,14 @@ impl CairnEngine {
 
         let displayed_for_log: Vec<(DocId, RankFeatures)> = scored
             .iter()
-            .map(|(_, _, feat, _, cand, _)| (cand.doc_id, *feat))
+            .filter_map(|(_, _, feat, _, cand_idx_opt, live_opt)| {
+                let did = if let Some(ci) = cand_idx_opt {
+                    candidates[*ci].doc_id
+                } else {
+                    live_opt.as_ref()?.0.doc_id
+                };
+                Some((did, *feat))
+            })
             .collect();
 
         let query_id = if adapt && !q_stems.is_empty() {
@@ -889,16 +963,16 @@ impl CairnEngine {
         };
 
         let mut hits = Vec::with_capacity(scored.len());
-        for (idx, (score, recurrent_delta, features, contributions, cand, live_meta)) in
+        for (idx, (score, recurrent_delta, features, contributions, cand_idx_opt, live_meta)) in
             scored.into_iter().enumerate()
         {
-            let learned = self
-                .learner
-                .query_doc_stats
-                .get(&sig)
-                .and_then(|m| m.get(&cand.doc_id))
-                .is_some_and(|st| st.clicks > 0.01 || st.positive_votes > 0.01);
-            if let Some(lh) = live_meta {
+            if let Some((cand, lh)) = live_meta {
+                let learned = self
+                    .learner
+                    .query_doc_stats
+                    .get(sig)
+                    .and_then(|m| m.get(&cand.doc_id))
+                    .is_some_and(|st| st.clicks > 0.01 || st.positive_votes > 0.01);
                 hits.push(SearchHit {
                     rank: idx + 1,
                     doc_id: cand.doc_id,
@@ -921,29 +995,38 @@ impl CairnEngine {
                     is_live: true,
                     source: lh.source,
                 });
-            } else if let Some(doc) = self.index.docs.get(&cand.doc_id) {
-                hits.push(SearchHit {
-                    rank: idx + 1,
-                    doc_id: cand.doc_id,
-                    url: doc.url.clone(),
-                    title: doc.title.clone(),
-                    snippet: build_snippet(&doc.body, &doc.description, trimmed, 190),
-                    score,
-                    recurrent_delta,
-                    learned,
-                    pagerank: doc.pagerank,
-                    features,
-                    contributions,
-                    matched_terms: cand.matched_terms,
-                    expanded_hits: cand.expanded_hits,
-                    original_terms_matched: cand.original_terms_matched,
-                    expanded_terms_matched: cand.expanded_terms_matched,
-                    query_coverage: cand.query_coverage,
-                    query_doc_ctr: features.0[5],
-                    provenance: doc.provenance,
-                    is_live: false,
-                    source: doc.provenance.as_str().to_string(),
-                });
+            } else if let Some(ci) = cand_idx_opt {
+                let cand = &candidates[ci];
+                let learned = self
+                    .learner
+                    .query_doc_stats
+                    .get(sig)
+                    .and_then(|m| m.get(&cand.doc_id))
+                    .is_some_and(|st| st.clicks > 0.01 || st.positive_votes > 0.01);
+                if let Some(doc) = self.index.docs.get(&cand.doc_id) {
+                    hits.push(SearchHit {
+                        rank: idx + 1,
+                        doc_id: cand.doc_id,
+                        url: doc.url.clone(),
+                        title: doc.title.clone(),
+                        snippet: build_snippet(&doc.body, &doc.description, trimmed, 190),
+                        score,
+                        recurrent_delta,
+                        learned,
+                        pagerank: doc.pagerank,
+                        features,
+                        contributions,
+                        matched_terms: cand.matched_terms,
+                        expanded_hits: cand.expanded_hits,
+                        original_terms_matched: cand.original_terms_matched.clone(),
+                        expanded_terms_matched: cand.expanded_terms_matched.clone(),
+                        query_coverage: cand.query_coverage,
+                        query_doc_ctr: features.0[5],
+                        provenance: doc.provenance,
+                        is_live: false,
+                        source: doc.provenance.as_str().to_string(),
+                    });
+                }
             }
         }
 
@@ -987,7 +1070,7 @@ impl CairnEngine {
             needs_live: false,
             confidence: 0.0,
         };
-        let decision = self.evaluate_live_need(trimmed, &resp);
+        let decision = self.evaluate_live_need_parsed(parsed_q, &resp);
         resp.needs_live = if has_live_results {
             false
         } else {

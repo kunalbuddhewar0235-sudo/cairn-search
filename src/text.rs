@@ -309,8 +309,32 @@ pub fn hamming_distance(a: u64, b: u64) -> u32 {
     (a ^ b).count_ones()
 }
 
-/// Levenshtein edit distance between two strings (Unicode char-aware).
+/// Levenshtein edit distance between two strings (fast ASCII byte path + Unicode char fallback).
 pub fn levenshtein(a: &str, b: &str) -> usize {
+    if a == b {
+        return 0;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        if ab.is_empty() {
+            return bb.len();
+        }
+        if bb.is_empty() {
+            return ab.len();
+        }
+        let mut prev: Vec<usize> = (0..=bb.len()).collect();
+        let mut curr = vec![0usize; bb.len() + 1];
+        for (i, &ca) in ab.iter().enumerate() {
+            curr[0] = i + 1;
+            for (j, &cb) in bb.iter().enumerate() {
+                let cost = usize::from(ca != cb);
+                curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            }
+            std::mem::swap(&mut prev, &mut curr);
+        }
+        return prev[bb.len()];
+    }
     let a_chars: Vec<char> = a.chars().collect();
     let b_chars: Vec<char> = b.chars().collect();
     if a_chars.is_empty() {

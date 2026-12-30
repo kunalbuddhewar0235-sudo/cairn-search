@@ -47,6 +47,8 @@ fn run(args: &[String]) -> Result<(), String> {
         "click" => cmd_click(state_path, rest),
         "rate" => cmd_rate(state_path, rest),
         "stats" => cmd_stats(state_path),
+        "diagnose" => cmd_diagnose(state_path),
+        "repair" => cmd_repair(state_path, rest),
         "reset-learning" => cmd_reset_learning(state_path),
         "compact" => {
             let eng = CairnEngine::open(&state_path)?;
@@ -708,6 +710,54 @@ fn print_stats(engine: &CairnEngine) {
     }
 }
 
+fn cmd_diagnose(state_path: PathBuf) -> Result<(), String> {
+    let eng = CairnEngine::open(&state_path)?;
+    let d = eng.diagnose();
+    println!("Cairn State Diagnostics: {}", state_path.display());
+    println!(
+        "  snapshot_version: {:?} (latest: {})",
+        d.snapshot_version, d.latest_version
+    );
+    println!(
+        "  docs: total={} crawled={} legacy_unknown={} live_snapshot={} suspect_short_legacy={}",
+        d.total_docs,
+        d.crawled_docs,
+        d.legacy_unknown_docs,
+        d.live_snapshot_docs,
+        d.suspect_short_legacy_docs
+    );
+    println!(
+        "  wal: records={} bytes={} corrupt_tail={}",
+        d.wal_records, d.wal_bytes, d.wal_has_corrupt_tail
+    );
+    println!(
+        "  learning: term_associations={} reformulations={} linear_healthy={} recurrent_healthy={}",
+        d.term_associations, d.reformulations, d.linear_weights_healthy, d.recurrent_weights_healthy
+    );
+    println!("  live_cache_queries: {}", d.live_cache_queries);
+    Ok(())
+}
+
+fn cmd_repair(state_path: PathBuf, args: &[String]) -> Result<(), String> {
+    let drop_legacy = args.iter().any(|a| a == "--drop-legacy");
+    let drop_live = args.iter().any(|a| a == "--drop-live-snapshots");
+    let reset_learning = args.iter().any(|a| a == "--reset-learning");
+    let mut eng = CairnEngine::open(&state_path)?;
+    let report = eng.repair_index(drop_legacy, drop_live, reset_learning)?;
+    println!("Repair complete for {}", state_path.display());
+    if let Some(bak) = report.backup_path {
+        println!("  backup: {}", bak.display());
+    }
+    println!(
+        "  removed_legacy={} removed_live_snapshots={} remaining_docs={} learning_reset={}",
+        report.removed_legacy,
+        report.removed_live_snapshots,
+        report.remaining_docs,
+        report.learning_reset
+    );
+    Ok(())
+}
+
 fn parse_usize_flag(args: &[String], idx: usize, name: &str) -> Result<usize, String> {
     let raw = args
         .get(idx + 1)
@@ -718,7 +768,7 @@ fn parse_usize_flag(args: &[String], idx: usize, name: &str) -> Result<usize, St
 
 fn print_help() {
     println!(
-        "cairn {} — self-improving web search engine (100% safe pure Rust, zero crates)\n\n\
+        "cairn {} — self-improving web search engine (100% safe pure Rust)\n\n\
 USAGE:\n  \
   cairn [--state PATH] <COMMAND> [OPTIONS]\n\n\
 COMMANDS:\n  \
@@ -729,6 +779,8 @@ COMMANDS:\n  \
   click <query-id> <doc-id|rank>   Record click feedback (--rank --dwell SECS)\n  \
   rate <doc-id> <up|down>          Record explicit vote (--query-id ID)\n  \
   stats                            Show index stats, learned LTR weights, associations & PageRank\n  \
+  diagnose                         Inspect provenance, legacy live contamination, WAL & weight health\n  \
+  repair [options]                 Back up and rebuild (--drop-legacy --drop-live-snapshots --reset-learning)\n  \
   serve [--addr 127.0.0.1:8080]    Run pure-Rust HTTP/1.1 JSON API server\n  \
   repl                             Launch interactive search/crawl/learn shell\n  \
   reset-learning                   Reset learned weights & click stats (keep crawled index)",

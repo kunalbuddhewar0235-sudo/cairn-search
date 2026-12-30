@@ -17,6 +17,7 @@ const OP_CLICK: u8 = 1;
 const OP_RATE: u8 = 2;
 const OP_RESET_LEARNING: u8 = 3;
 const OP_UPSERT_DOC: u8 = 4;
+const OP_UPSERT_DOC_V2: u8 = 5;
 const MAX_WAL_RECORD_BYTES: usize = 128 * 1024;
 const MAX_WAL_STRING_BYTES: usize = 64 * 1024;
 
@@ -42,6 +43,16 @@ pub enum WalOp {
         body: String,
         fetched_at: u64,
         depth: u8,
+    },
+    UpsertDocV2 {
+        url: String,
+        title: String,
+        description: String,
+        headings: String,
+        body: String,
+        fetched_at: u64,
+        depth: u8,
+        provenance: u8,
     },
 }
 
@@ -142,6 +153,29 @@ pub fn append_wal(state_path: &Path, op: &WalOp) -> Result<(), String> {
                 return Err("WAL UpsertDoc record exceeds 128 KB limit".to_string());
             }
         }
+        WalOp::UpsertDocV2 {
+            url,
+            title,
+            description,
+            headings,
+            body,
+            fetched_at,
+            depth,
+            provenance,
+        } => {
+            payload.push(OP_UPSERT_DOC_V2);
+            write_wal_str(&mut payload, url);
+            write_wal_str(&mut payload, title);
+            write_wal_str(&mut payload, description);
+            write_wal_str(&mut payload, headings);
+            write_wal_str(&mut payload, body);
+            payload.extend_from_slice(&fetched_at.to_le_bytes());
+            payload.push(*depth);
+            payload.push(*provenance);
+            if payload.len() > MAX_WAL_RECORD_BYTES {
+                return Err("WAL UpsertDocV2 record exceeds 128 KB limit".to_string());
+            }
+        }
     }
     let checksum = fnv1a_64(&payload);
 
@@ -217,6 +251,54 @@ pub fn clear_wal(state_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Inspect WAL consistency: returns `(valid_records, byte_len, has_corrupt_or_torn_tail)`.
+pub fn inspect_wal(state_path: &Path) -> (usize, u64, bool) {
+    let path = wal_path_for(state_path);
+    let Ok(mut file) = File::open(&path) else {
+        return (0, 0, false);
+    };
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return (0, 0, true);
+    }
+    let byte_len = bytes.len() as u64;
+    if byte_len == 0 {
+        return (0, 0, false);
+    }
+    if bytes.len() < WAL_MAGIC.len() || &bytes[..WAL_MAGIC.len()] != WAL_MAGIC {
+        return (0, byte_len, true);
+    }
+    let mut count = 0usize;
+    let mut pos = WAL_MAGIC.len();
+    let mut corrupt = false;
+    while pos < bytes.len() {
+        if pos + 4 > bytes.len() {
+            corrupt = true;
+            break;
+        }
+        let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if len == 0 || len > MAX_WAL_RECORD_BYTES || pos + len + 8 > bytes.len() {
+            corrupt = true;
+            break;
+        }
+        let payload = &bytes[pos..pos + len];
+        let stored_sum = u64::from_le_bytes(bytes[pos + len..pos + len + 8].try_into().unwrap());
+        pos += len + 8;
+        if fnv1a_64(payload) != stored_sum {
+            corrupt = true;
+            break;
+        }
+        if decode_op(payload).is_some() {
+            count += 1;
+        } else {
+            corrupt = true;
+            break;
+        }
+    }
+    (count, byte_len, corrupt)
+}
+
 fn decode_op(payload: &[u8]) -> Option<WalOp> {
     let tag = *payload.first()?;
     match tag {
@@ -275,6 +357,30 @@ fn decode_op(payload: &[u8]) -> Option<WalOp> {
                 body,
                 fetched_at,
                 depth,
+            })
+        }
+        OP_UPSERT_DOC_V2 => {
+            let mut pos = 1;
+            let url = read_wal_str(payload, &mut pos)?;
+            let title = read_wal_str(payload, &mut pos)?;
+            let description = read_wal_str(payload, &mut pos)?;
+            let headings = read_wal_str(payload, &mut pos)?;
+            let body = read_wal_str(payload, &mut pos)?;
+            if pos + 10 != payload.len() {
+                return None;
+            }
+            let fetched_at = u64::from_le_bytes(payload[pos..pos + 8].try_into().ok()?);
+            let depth = payload[pos + 8];
+            let provenance = payload[pos + 9];
+            Some(WalOp::UpsertDocV2 {
+                url,
+                title,
+                description,
+                headings,
+                body,
+                fetched_at,
+                depth,
+                provenance,
             })
         }
         _ => None,

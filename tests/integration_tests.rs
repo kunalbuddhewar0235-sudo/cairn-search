@@ -162,9 +162,9 @@ fn spelling_correction_and_reformulation_learning_work() {
         typo.spell_suggestions
     );
 
-    let _ = engine.search("rust ranking", 5, true);
+    let _ = engine.search("rust bm25f ranking", 5, true);
     let _ = engine.search("rust bm25f pagerank", 5, true);
-    let related = engine.learner.related_queries("rust ranking", 3);
+    let related = engine.learner.related_queries("rust bm25f ranking", 3);
     assert!(
         related.iter().any(|q| q == "rust bm25f pagerank"),
         "expected learned reformulation suggestion, got {related:?}"

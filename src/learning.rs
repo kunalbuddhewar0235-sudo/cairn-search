@@ -33,20 +33,20 @@ pub const FEATURE_NAMES: [&str; NUM_FEATURES] = [
     "exploration_bonus",
 ];
 
-/// Conservative starting weights before any user interaction occurs.
+/// Conservative starting weights anchored strongly on lexical relevance before user feedback.
 pub const INITIAL_WEIGHTS: [f64; NUM_FEATURES] = [
-    2.60, // bm25f
-    1.15, // phrase_proximity
-    0.95, // title_coverage
+    3.00, // bm25f
+    1.25, // phrase_proximity
+    1.15, // title_coverage
     0.65, // anchor_match
-    0.55, // pagerank
-    1.60, // query_doc_ctr
-    0.75, // doc_global_quality
-    0.80, // dwell_quality
-    0.20, // recency_freshness
-    0.90, // semantic_boost
-    0.25, // url_depth_score
-    0.35, // exploration_bonus
+    0.45, // pagerank
+    1.20, // query_doc_ctr
+    0.20, // doc_global_quality (kept small so unrelated popular docs never dominate)
+    0.65, // dwell_quality
+    0.15, // recency_freshness
+    0.55, // semantic_boost
+    0.20, // url_depth_score
+    0.25, // exploration_bonus
 ];
 
 const DECAY_HALF_LIFE_SECS: f64 = 30.0 * 86_400.0;
@@ -279,8 +279,12 @@ impl LearningEngine {
     }
 
     /// Suggest learned expansion terms for `query` from the term-association graph.
+    /// Excludes generic bridge words and caps weights strictly so expansion only refines eligible docs.
     pub fn expanded_terms(&self, query: &str, max_terms: usize) -> Vec<(String, f64)> {
-        let stems = unique_stems(query);
+        let stems: Vec<String> = unique_stems(query)
+            .into_iter()
+            .filter(|s| !is_generic_bridge_stem(s))
+            .collect();
         if stems.is_empty() {
             return Vec::new();
         }
@@ -288,7 +292,7 @@ impl LearningEngine {
         for stem in &stems {
             if let Some(edges) = self.term_associations.get(stem) {
                 for (target, &w) in edges {
-                    if !stems.contains(target) && w > 0.25 {
+                    if !stems.contains(target) && !is_generic_bridge_stem(target) && w >= 0.45 {
                         let entry = scores.entry(target.clone()).or_insert((0.0, 0));
                         entry.0 += w;
                         entry.1 += 1;
@@ -303,8 +307,8 @@ impl LearningEngine {
             .filter(|(_, (_, count))| *count >= min_coverage)
             .map(|(t, (raw, count))| {
                 let coverage = count as f64 / q_len;
-                let norm = raw / (raw + 5.0);
-                (t, (norm * coverage * 0.28).min(0.22))
+                let norm = raw / (raw + 6.0);
+                (t, (norm * coverage * 0.22).min(0.16))
             })
             .collect();
         pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -332,6 +336,7 @@ impl LearningEngine {
     }
 
     /// Compute the adaptive learning features for a candidate document.
+    /// Keeps CTR and dwell strictly query-conditioned while minimizing global popularity bleed.
     pub fn learned_features(
         &self,
         signature: &str,
@@ -348,11 +353,12 @@ impl LearningEngine {
         let dg = self.doc_stats.get(&doc_id);
 
         let query_doc_ctr = qd.map(|s| s.smoothed_ctr()).unwrap_or(0.12);
-        let doc_global_quality = dg.map(|s| s.quality_score() * 0.45).unwrap_or(0.0);
+        // Tightly cap global document quality so unrelated popular docs never dominate new topics.
+        let doc_global_quality = dg.map(|s| s.quality_score() * 0.22).unwrap_or(0.0);
         let dwell_quality = qd
             .map(|s| s.dwell_quality())
             .filter(|&v| v > 0.0)
-            .or_else(|| dg.map(|s| s.dwell_quality() * 0.18))
+            .or_else(|| dg.map(|s| s.dwell_quality() * 0.06))
             .unwrap_or(0.0);
 
         let age_days = now.saturating_sub(fetched_at) as f64 / 86_400.0;
@@ -360,16 +366,21 @@ impl LearningEngine {
 
         let mut query_match_sum = 0.0;
         for qs in query_stems {
+            if is_generic_bridge_stem(qs) {
+                continue;
+            }
             let mut per_stem = 0.0;
             if let Some(edges) = self.term_associations.get(qs) {
                 for ds in doc_key_stems {
-                    if let Some(&w) = edges.get(ds) {
+                    if !is_generic_bridge_stem(ds)
+                        && let Some(&w) = edges.get(ds)
+                    {
                         per_stem += w;
                     }
                 }
             }
             if per_stem > 0.0 {
-                query_match_sum += per_stem / (per_stem + 4.0);
+                query_match_sum += per_stem / (per_stem + 5.0);
             }
         }
         let semantic_boost = if !query_stems.is_empty() {
@@ -377,13 +388,16 @@ impl LearningEngine {
             let agreeing = query_stems
                 .iter()
                 .filter(|qs| {
-                    self.term_associations
-                        .get(*qs)
-                        .is_some_and(|edges| doc_key_stems.iter().any(|ds| edges.contains_key(ds)))
+                    !is_generic_bridge_stem(qs)
+                        && self.term_associations.get(*qs).is_some_and(|edges| {
+                            doc_key_stems
+                                .iter()
+                                .any(|ds| !is_generic_bridge_stem(ds) && edges.contains_key(ds))
+                        })
                 })
                 .count();
             if query_stems.len() >= 2 && agreeing < query_stems.len() {
-                (coverage * 0.25).clamp(0.0, 1.0)
+                (coverage * 0.20).clamp(0.0, 1.0)
             } else {
                 coverage.clamp(0.0, 1.0)
             }
@@ -398,9 +412,9 @@ impl LearningEngine {
             .map(|m| m.values().map(|s| s.impressions).sum())
             .unwrap_or(0.0);
         let exploration_bonus = if q_total_imps > 1.0 {
-            ((q_total_imps.ln_1p() / (imps + 1.0)).sqrt() * 0.25).clamp(0.0, 1.0)
+            ((q_total_imps.ln_1p() / (imps + 1.0)).sqrt() * 0.20).clamp(0.0, 1.0)
         } else {
-            0.25
+            0.20
         };
 
         (
@@ -417,7 +431,49 @@ impl LearningEngine {
         features.dot(&self.weights)
     }
 
-    /// Record impressions for a served search result list and detect genuine reformulations.
+    /// Replace the displayed document list on an existing active query snapshot without
+    /// logging a duplicate search or triggering a self-reformulation (used when background
+    /// live results arrive for the exact same query_id).
+    pub fn update_displayed_snapshot(
+        &mut self,
+        query_id: u64,
+        displayed: Vec<(DocId, RankFeatures)>,
+    ) -> bool {
+        if query_id == 0 {
+            return false;
+        }
+        if let Some(snap) = self
+            .recent_queries
+            .iter_mut()
+            .find(|q| q.query_id == query_id)
+        {
+            let now = unix_now();
+            let sig = snap.signature.clone();
+            let existing_ids: HashSet<DocId> = snap.displayed.iter().map(|(d, _)| *d).collect();
+            for (doc_id, _) in &displayed {
+                if !existing_ids.contains(doc_id) {
+                    let qd = self
+                        .query_doc_stats
+                        .entry(sig.clone())
+                        .or_default()
+                        .entry(*doc_id)
+                        .or_default();
+                    qd.apply_decay(now);
+                    qd.impressions += 1.0;
+
+                    let dg = self.doc_stats.entry(*doc_id).or_default();
+                    dg.apply_decay(now);
+                    dg.impressions += 1.0;
+                }
+            }
+            snap.displayed = displayed;
+            return true;
+        }
+        false
+    }
+
+    /// Record impressions for a served search result list and detect genuine reformulations
+    /// using discriminative Jaccard overlap (plus separate strict spelling-correction check).
     /// Zero-stem queries (e.g., `"the and of"`) return `0` and are not logged.
     pub fn record_search(
         &mut self,
@@ -437,21 +493,21 @@ impl LearningEngine {
         let result_count = displayed.len();
 
         // Only record a reformulation when:
-        // 1. The previous query occurred inside the session window,
-        // 2. The previous query was *unsatisfied* (no click),
-        // 3. The new query actually returned results (> 0 hits, ignoring typos like "cralwer"),
-        // 4. The queries are topically related (shared stem OR small edit distance).
+        // 1. Previous query occurred inside the session window,
+        // 2. Previous query was *unsatisfied* (no click),
+        // 3. New query actually returned results (> 0 hits, ignoring typos like "cralwer"),
+        // 4. Queries pass strict Jaccard overlap on discriminative tokens OR genuine spelling correction.
         if let Some(prev) = self.last_query.take() {
             let prev_sig = query_signature(&prev.raw_query);
-            let within_window = now.saturating_sub(prev.timestamp) <= SESSION_REFORMULATION_WINDOW_SECS;
-            let shares_stem = prev.stems.iter().any(|ps| stems.contains(ps));
-            let similar_spelling = levenshtein(&prev_sig, &signature) <= 2;
+            let within_window =
+                now.saturating_sub(prev.timestamp) <= SESSION_REFORMULATION_WINDOW_SECS;
 
             if within_window
                 && !prev.had_click
                 && result_count > 0
                 && prev_sig != signature
-                && (shares_stem || similar_spelling)
+                && (is_genuine_reformulation(&prev.stems, &stems)
+                    || is_genuine_spelling_correction(&prev.raw_query, raw_query))
             {
                 let key = (prev.raw_query.trim().to_string(), raw_query.trim().to_string());
                 if self.reformulations.len() < MAX_REFORMULATIONS
@@ -459,16 +515,26 @@ impl LearningEngine {
                 {
                     *self.reformulations.entry(key).or_insert(0) += 1;
                 }
-                for ps in &prev.stems {
-                    for ns in &stems {
-                        if ps != ns {
+                // Only reinforce novel discriminative terms conservatively (never cross-product generic words).
+                let prev_disc: Vec<&String> = prev
+                    .stems
+                    .iter()
+                    .filter(|s| !is_generic_bridge_stem(s) && !stems.contains(*s))
+                    .collect();
+                let next_disc: Vec<&String> = stems
+                    .iter()
+                    .filter(|s| !is_generic_bridge_stem(s) && !prev.stems.contains(*s))
+                    .collect();
+                if prev_disc.len() <= 2 && next_disc.len() <= 2 {
+                    for ps in &prev_disc {
+                        for ns in &next_disc {
                             let entry = self
                                 .term_associations
-                                .entry(ps.clone())
+                                .entry((*ps).clone())
                                 .or_default()
-                                .entry(ns.clone())
+                                .entry((*ns).clone())
                                 .or_insert(0.0);
-                            *entry = (*entry + 0.25).min(8.0);
+                            *entry = (*entry + 0.12).min(4.0);
                         }
                     }
                 }
@@ -656,13 +722,16 @@ impl LearningEngine {
 
         let mut associations_updated = 0usize;
         for qs in &stems {
+            if is_generic_bridge_stem(qs) {
+                continue;
+            }
             let map = self.term_associations.entry(qs.clone()).or_default();
             for ds in clicked_doc_key_stems.iter().take(12) {
-                if qs == ds {
+                if qs == ds || is_generic_bridge_stem(ds) {
                     continue;
                 }
                 let entry = map.entry(ds.clone()).or_insert(0.0);
-                *entry = (*entry + 0.45 * confidence).min(10.0);
+                *entry = (*entry + 0.35 * confidence).min(8.0);
                 associations_updated += 1;
             }
             if map.len() > MAX_ASSOC_EDGES_PER_TERM {
@@ -674,6 +743,9 @@ impl LearningEngine {
                 }
             }
         }
+
+        // Guard against corrupted or diverging updates without deleting crawled corpus.
+        let _ = self.validate_or_rollback_weights();
 
         Ok(FeedbackOutcome {
             query_id,
@@ -755,10 +827,13 @@ impl LearningEngine {
                 }
             }
 
-            let delta = if positive { 0.65 } else { -0.35 };
+            let delta = if positive { 0.45 } else { -0.35 };
             for qs in &snapshot.stems {
+                if is_generic_bridge_stem(qs) {
+                    continue;
+                }
                 for ds in doc_key_stems.iter().take(10) {
-                    if qs == ds {
+                    if qs == ds || is_generic_bridge_stem(ds) {
                         continue;
                     }
                     let entry = self
@@ -767,10 +842,11 @@ impl LearningEngine {
                         .or_default()
                         .entry(ds.clone())
                         .or_insert(0.0);
-                    *entry = (*entry + delta).clamp(0.0, 10.0);
+                    *entry = (*entry + delta).clamp(0.0, 8.0);
                     associations_updated += 1;
                 }
             }
+            let _ = self.validate_or_rollback_weights();
         }
 
         FeedbackOutcome {
@@ -781,6 +857,25 @@ impl LearningEngine {
             new_query_doc_ctr: new_ctr,
             deduplicated: false,
         }
+    }
+
+    /// Detect corrupted or non-finite linear/recurrent parameters and restore conservative defaults.
+    /// Returns `true` if a rollback occurred.
+    pub fn validate_or_rollback_weights(&mut self) -> bool {
+        let linear_bad = self
+            .weights
+            .iter()
+            .any(|w| !w.is_finite() || w.abs() > 10.0)
+            || self.weights[0] < 1.0;
+        let rec_bad = !self.recurrent.is_healthy();
+        let rolled = linear_bad || rec_bad;
+        if linear_bad {
+            self.weights = self.initial_weights;
+        }
+        if rec_bad {
+            self.recurrent.reset();
+        }
+        rolled
     }
 
     fn pairwise_sgd_step(&mut self, winner: &RankFeatures, loser: &RankFeatures, scale: f64) {
@@ -797,14 +892,16 @@ impl LearningEngine {
         for i in 0..NUM_FEATURES {
             let reg = self.l2_reg * (self.weights[i] - self.initial_weights[i]);
             self.weights[i] += step * diff[i] - eff_lr * reg;
+            // Enforce conservative relevance-preserving bounds so learned weights cannot invert BM25F.
             self.weights[i] = match i {
-                0 => self.weights[i].clamp(0.5, 6.0),
-                11 => self.weights[i].clamp(0.0, 1.5),
-                _ => self.weights[i].clamp(-1.5, 5.5),
+                0 => self.weights[i].clamp(1.5, 6.0),  // bm25f
+                6 => self.weights[i].clamp(-0.5, 0.8), // doc_global_quality
+                11 => self.weights[i].clamp(0.0, 0.9), // exploration_bonus
+                _ => self.weights[i].clamp(-1.0, 4.5),
             };
         }
         self.recurrent
-            .train_pair(&winner.0, &loser.0, eff_lr * scale * 0.5, self.l2_reg);
+            .train_pair(&winner.0, &loser.0, eff_lr * scale * 0.35, self.l2_reg);
         self.total_ltr_updates = self.total_ltr_updates.saturating_add(1);
     }
 
@@ -855,6 +952,143 @@ impl LearningEngine {
         list.truncate(limit);
         list
     }
+}
+
+/// High-frequency, low-discriminative words excluded ONLY from reformulation/expansion bridges
+/// (never stripped from BM25F indexing or matching).
+pub fn is_generic_bridge_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "guide"
+            | "tutori"
+            | "tutorial"
+            | "best"
+            | "tip"
+            | "review"
+            | "exampl"
+            | "overview"
+            | "intro"
+            | "introduction"
+            | "list"
+            | "top"
+            | "free"
+            | "onlin"
+            | "new"
+            | "vs"
+            | "help"
+            | "learn"
+            | "info"
+            | "doc"
+            | "document"
+            | "articl"
+            | "page"
+            | "site"
+            | "web"
+            | "app"
+            | "tool"
+            | "software"
+            | "system"
+            | "tech"
+            | "technology"
+            | "data"
+            | "algorithm"
+            | "model"
+            | "make"
+            | "use"
+            | "get"
+            | "full"
+            | "simple"
+            | "easy"
+            | "modern"
+            | "good"
+            | "great"
+            | "fast"
+            | "code"
+            | "cod"
+            | "program"
+            | "programm"
+            | "project"
+            | "source"
+            | "open"
+            | "download"
+            | "version"
+            | "official"
+            | "explain"
+    )
+}
+
+/// Strict discriminative Jaccard similarity gate for session query reformulation detection.
+/// Rejects unrelated queries sharing only one generic or incidental word.
+pub fn is_genuine_reformulation(prev_stems: &[String], next_stems: &[String]) -> bool {
+    let a: HashSet<&str> = prev_stems
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !is_generic_bridge_stem(s))
+        .collect();
+    let b: HashSet<&str> = next_stems
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !is_generic_bridge_stem(s))
+        .collect();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let inter = a.intersection(&b).count();
+    let union = a.union(&b).count();
+    if inter == 0 || union == 0 {
+        return false;
+    }
+    let max_len = a.len().max(b.len());
+    let jaccard = inter as f64 / union as f64;
+    if max_len >= 3 {
+        inter >= 2 && jaccard >= 0.50
+    } else {
+        // For short 1-2 word queries, require genuine multi-word containment
+        // (prevents "android browser" <-> "ios browser" from merging unrelated topics).
+        inter >= 1 && jaccard >= 0.50 && a.len() != b.len()
+    }
+}
+
+/// Separate strict detector for spelling corrections (e.g., "rust crwaler" -> "rust crawler").
+pub fn is_genuine_spelling_correction(prev_raw: &str, next_raw: &str) -> bool {
+    let p_toks: Vec<String> = prev_raw
+        .split_whitespace()
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    let n_toks: Vec<String> = next_raw
+        .split_whitespace()
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    if p_toks.is_empty() || p_toks.len() != n_toks.len() {
+        return false;
+    }
+    let mut changed = 0usize;
+    for (a, b) in p_toks.iter().zip(n_toks.iter()) {
+        if a == b {
+            continue;
+        }
+        changed += 1;
+        let max_len = a.len().max(b.len());
+        if max_len < 4 {
+            return false;
+        }
+        let dist = levenshtein(a, b);
+        let allowed = if max_len <= 5 { 1 } else { 2 };
+        if dist > allowed {
+            return false;
+        }
+    }
+    if changed == 0 || changed > 1 {
+        return false;
+    }
+    let p_joined = p_toks.join(" ");
+    let n_joined = n_toks.join(" ");
+    let max_total = p_joined.len().max(n_joined.len());
+    if max_total < 5 {
+        return false;
+    }
+    let sim = 1.0 - (levenshtein(&p_joined, &n_joined) as f64 / max_total as f64);
+    sim >= 0.72
 }
 
 fn sigmoid(x: f64) -> f64 {

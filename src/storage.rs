@@ -4,16 +4,16 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::index::{DocId, Document, SearchIndex};
+use crate::index::{DocId, DocProvenance, Document, SearchIndex};
 use crate::learning::{
     FeedbackStat, LastQueryState, LearningEngine, QuerySnapshot, RankFeatures, NUM_FEATURES,
 };
 use crate::text::fnv1a_64;
 
 const MAGIC: &[u8; 6] = b"CAIRN1";
-const FORMAT_VERSION: u32 = 5;
+pub const FORMAT_VERSION: u32 = 6;
 
 const MAX_DOCS: usize = 5_000_000;
 const MAX_LIST_LEN: usize = 2_000_000;
@@ -56,6 +56,7 @@ pub fn serialize_state(index: &SearchIndex, learner: &LearningEngine) -> Vec<u8>
         write_u32(&mut buf, d.url_depth as u32);
         write_opt_str(&mut buf, d.etag.as_deref());
         write_opt_str(&mut buf, d.last_modified.as_deref());
+        buf.push(d.provenance.as_u8());
     }
 
     // 2. Learning state
@@ -183,13 +184,53 @@ pub fn write_state_bytes(path: &Path, buf: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Persist both the search index and online learning state atomically.
+/// Read the snapshot format version header without deserializing the full index.
+pub fn peek_state_version(path: &Path) -> Result<u32, String> {
+    let mut f = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let mut hdr = [0u8; 10];
+    f.read_exact(&mut hdr)
+        .map_err(|e| format!("failed to read header {}: {e}", path.display()))?;
+    if &hdr[..MAGIC.len()] != MAGIC {
+        return Err("invalid Cairn state magic header".to_string());
+    }
+    Ok(u32::from_le_bytes(hdr[6..10].try_into().unwrap()))
+}
+
+/// Create a non-destructive backup copy `<state>.v{old}.bak` before migrating an older snapshot.
+pub fn backup_before_migration(path: &Path) -> Result<Option<PathBuf>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let ver = match peek_state_version(path) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    if ver >= FORMAT_VERSION {
+        return Ok(None);
+    }
+    let mut bak_name = path.as_os_str().to_os_string();
+    bak_name.push(format!(".v{ver}.bak"));
+    let bak_path = PathBuf::from(bak_name);
+    if !bak_path.exists() {
+        fs::copy(path, &bak_path).map_err(|e| {
+            format!(
+                "failed to back up {} to {}: {e}",
+                path.display(),
+                bak_path.display()
+            )
+        })?;
+    }
+    Ok(Some(bak_path))
+}
+
+/// Persist both the search index and online learning state atomically, backing up older formats first.
 pub fn save_state(path: &Path, index: &SearchIndex, learner: &LearningEngine) -> Result<(), String> {
+    let _ = backup_before_migration(path)?;
     let bytes = serialize_state(index, learner);
     write_state_bytes(path, &bytes)
 }
 
-/// Load persisted state (supports v2 and v3) and rebuild inverted index + PageRank.
+/// Load persisted state (supports v2..=v6) and rebuild inverted index + PageRank.
 pub fn load_state(path: &Path) -> Result<(SearchIndex, LearningEngine), String> {
     let meta = fs::metadata(path).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
     if meta.len() as usize > MAX_STATE_FILE_BYTES {
@@ -255,6 +296,11 @@ pub fn load_state(path: &Path) -> Result<(SearchIndex, LearningEngine), String> 
         } else {
             (None, None)
         };
+        let provenance = if version >= 6 {
+            DocProvenance::from_u8(cur.read_bytes(1)?[0])
+        } else {
+            DocProvenance::LegacyUnknown
+        };
 
         index.insert_raw_document(Document {
             id,
@@ -273,6 +319,7 @@ pub fn load_state(path: &Path) -> Result<(SearchIndex, LearningEngine), String> 
             url_depth,
             etag,
             last_modified,
+            provenance,
             title_len: 0,
             headings_len: 0,
             anchor_len: 0,

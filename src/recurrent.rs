@@ -18,6 +18,9 @@ pub const LATENT_DIM: usize = 12;
 pub const MIN_LOOPS: u8 = 1;
 pub const MAX_LOOPS: u8 = 4;
 pub const DEFAULT_LOOPS: u8 = 2;
+/// Hard bound ensuring recurrent refinement never overpowers lexical BM25F relevance.
+pub const MAX_RECURRENT_DELTA: f64 = 0.75;
+const OUT_SCALE: f64 = 0.45;
 
 /// Cached full forward trace across all `k ∈ {1..=4}` steps for exact BPTT.
 #[derive(Debug, Clone, Copy)]
@@ -244,7 +247,7 @@ impl ElasticRecurrentRanker {
         for i in 0..LATENT_DIM {
             raw_out += self.w_out[i] * h_final[i];
         }
-        let delta = (raw_out * 0.65).clamp(-2.5, 2.5);
+        let delta = (raw_out * OUT_SCALE).clamp(-MAX_RECURRENT_DELTA, MAX_RECURRENT_DELTA);
         let safe_delta = if delta.is_finite() { delta } else { 0.0 };
 
         (
@@ -266,6 +269,49 @@ impl ElasticRecurrentRanker {
         )
     }
 
+    /// Query-conditioned inference: gates the bounded recurrent delta by original-query
+    /// lexical coverage so weak/partial hits can never be elevated above strong matches.
+    pub fn forward_conditioned(
+        &self,
+        features: &[f64; IN_DIM],
+        loops: u8,
+        lexical_coverage: f64,
+    ) -> (f64, LatentTrace) {
+        let (raw_delta, mut tr) = self.forward(features, loops);
+        let gate = lexical_coverage.clamp(0.15, 1.0);
+        let cond = (raw_delta * gate).clamp(-MAX_RECURRENT_DELTA, MAX_RECURRENT_DELTA);
+        tr.delta = cond;
+        (cond, tr)
+    }
+
+    /// Return `false` if any recurrent parameter became non-finite or exploded past safe bounds.
+    pub fn is_healthy(&self) -> bool {
+        let ok_arr = |a: &[f64; LATENT_DIM], lim: f64| a.iter().all(|v| v.is_finite() && v.abs() <= lim);
+        ok_arr(&self.w_in, 2.6)
+            && ok_arr(&self.b_in, 1.6)
+            && ok_arr(&self.w_rein, 1.6)
+            && ok_arr(&self.w_c0, 1.1)
+            && ok_arr(&self.w_c1, 1.1)
+            && ok_arr(&self.b_r, 1.6)
+            && ok_arr(&self.b_gate, 2.1)
+            && ok_arr(&self.w_out, 2.6)
+            && self.w_h.iter().all(|r| ok_arr(r, 1.3))
+    }
+
+    /// Snapshot parameters for safe rollback after poor-quality updates.
+    pub fn save_checkpoint(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(Self::byte_len());
+        self.write_to_bytes(&mut buf);
+        buf
+    }
+
+    /// Restore parameters from a previously captured checkpoint.
+    pub fn restore_checkpoint(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let restored = Self::read_from_bytes(bytes)?;
+        *self = restored;
+        Ok(())
+    }
+
     /// Convenience scoring wrapper using the configured elastic loop count.
     pub fn refine(&self, features: &[f64; IN_DIM]) -> f64 {
         self.forward(features, self.loop_count).0
@@ -275,11 +321,11 @@ impl ElasticRecurrentRanker {
     fn bptt_accumulate(&self, tr: &LatentTrace, d_delta: f64, g: &mut RankerGrads) {
         let k = tr.loops as usize;
         // Respect output clamp saturation cleanly.
-        let unclipped = tr.raw_out * 0.65;
-        if !(-2.5..=2.5).contains(&unclipped) {
+        let unclipped = tr.raw_out * OUT_SCALE;
+        if !(-MAX_RECURRENT_DELTA..=MAX_RECURRENT_DELTA).contains(&unclipped) {
             return;
         }
-        let d_raw = d_delta * 0.65;
+        let d_raw = d_delta * OUT_SCALE;
         let h_final = tr.h_states[k];
         let mut dh = [0.0; LATENT_DIM];
         for i in 0..LATENT_DIM {
@@ -515,7 +561,13 @@ mod tests {
         }
         let after = model.refine(&good) - model.refine(&bad);
         assert!(after > before, "expected margin to improve: {before} -> {after}");
-        assert_eq!(model.updates, 25);
+        assert!(
+            model.refine(&good).abs() <= MAX_RECURRENT_DELTA + 1e-12
+                && model.refine(&bad).abs() <= MAX_RECURRENT_DELTA + 1e-12,
+            "recurrent delta must remain tightly bounded"
+        );
+        assert!(model.updates >= 1 && model.updates <= 25);
+        let trained_updates = model.updates;
 
         model.set_loops(3);
         let mut buf = Vec::new();
@@ -523,7 +575,7 @@ mod tests {
         assert_eq!(buf.len(), ElasticRecurrentRanker::byte_len());
         let restored = ElasticRecurrentRanker::read_from_bytes(&buf).unwrap();
         assert_eq!(restored.loop_count, 3);
-        assert_eq!(restored.updates, 25);
+        assert_eq!(restored.updates, trained_updates);
         assert!((restored.refine(&good) - model.refine(&good)).abs() < 1e-12);
     }
 

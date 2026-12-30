@@ -15,6 +15,37 @@ pub type DocId = u32;
 const MAX_QUERY_LEN: usize = 512;
 const MAX_QUERY_TERMS: usize = 24;
 
+/// Provenance tracking separating permanent crawled documents from legacy or live results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DocProvenance {
+    #[default]
+    Crawled = 0,
+    LegacyUnknown = 1,
+    LiveSnapshot = 2,
+}
+
+impl DocProvenance {
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Crawled,
+            2 => Self::LiveSnapshot,
+            _ => Self::LegacyUnknown,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Crawled => "crawled",
+            Self::LegacyUnknown => "legacy_unknown",
+            Self::LiveSnapshot => "live_snapshot",
+        }
+    }
+}
+
 /// Stored metadata and link structure for an indexed web document.
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -34,6 +65,7 @@ pub struct Document {
     pub url_depth: usize,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    pub provenance: DocProvenance,
     pub title_len: u32,
     pub headings_len: u32,
     pub anchor_len: u32,
@@ -59,13 +91,18 @@ pub struct Posting {
 pub struct CandidateMatch {
     pub doc_id: DocId,
     pub bm25f: f64,
+    pub original_bm25f: f64,
+    pub expansion_bm25f: f64,
     pub phrase_proximity: f64,
     pub title_coverage: f64,
     pub anchor_match: f64,
     pub pagerank_norm: f64,
     pub url_depth_score: f64,
+    pub query_coverage: f64,
     pub matched_terms: usize,
     pub expanded_hits: usize,
+    pub original_terms_matched: Vec<String>,
+    pub expanded_terms_matched: Vec<String>,
 }
 
 /// Parsed user search query supporting `"exact phrase"`, `-exclude`, `OR`,
@@ -281,6 +318,14 @@ impl SearchIndex {
     }
 
     pub fn upsert_page(&mut self, page: &CrawledPage) -> DocId {
+        self.upsert_page_with_provenance(page, DocProvenance::Crawled)
+    }
+
+    pub fn upsert_page_with_provenance(
+        &mut self,
+        page: &CrawledPage,
+        provenance: DocProvenance,
+    ) -> DocId {
         let doc_id = if let Some(&existing) = self.url_to_id.get(&page.url) {
             self.remove_doc_index_entries(existing);
             existing
@@ -319,6 +364,7 @@ impl SearchIndex {
             url_depth,
             etag: page.etag.clone(),
             last_modified: page.last_modified.clone(),
+            provenance,
             title_len: 0,
             headings_len: 0,
             anchor_len: 0,
@@ -329,6 +375,18 @@ impl SearchIndex {
         self.docs.insert(doc_id, doc);
         self.index_document_fields(doc_id);
         doc_id
+    }
+
+    /// Remove a document cleanly from `docs`, `url_to_id`, and all inverted-index structures.
+    pub fn remove_doc(&mut self, doc_id: DocId) -> bool {
+        let Some(doc) = self.docs.remove(&doc_id) else {
+            return false;
+        };
+        if self.url_to_id.get(&doc.url).copied() == Some(doc_id) {
+            self.url_to_id.remove(&doc.url);
+        }
+        self.remove_doc_index_entries(doc_id);
+        true
     }
 
     pub fn insert_raw_document(&mut self, doc: Document) {
@@ -703,11 +761,14 @@ impl SearchIndex {
 
         #[derive(Default)]
         struct Acc {
-            bm25f: f64,
+            bm25f_orig: f64,
+            bm25f_exp: f64,
             title_hits: usize,
             anchor_hits: usize,
             matched_terms: usize,
             expanded_hits: usize,
+            orig_terms: Vec<String>,
+            exp_terms: Vec<String>,
             title_pos_sets: Vec<Vec<u16>>,
             body_pos_sets: Vec<Vec<u16>>,
         }
@@ -752,8 +813,9 @@ impl SearchIndex {
                     let term_score = idf * ((pseudo_tf * (k1 + 1.0)) / (pseudo_tf + k1));
 
                     let acc = accs.entry(doc_id).or_default();
-                    acc.bm25f += term_score;
+                    acc.bm25f_orig += term_score;
                     acc.matched_terms += 1;
+                    acc.orig_terms.push(stem.clone());
                     if posting.tf_title > 0 {
                         acc.title_hits += 1;
                     }
@@ -779,49 +841,53 @@ impl SearchIndex {
             });
         }
 
+        // Strict candidate eligibility (Priority 3):
+        // Learned expansion may ONLY refine scores of documents already eligible via original
+        // query terms (and passing phrase/negative/filter operators). Expansion-only unrelated
+        // documents are never injected into the candidate pool.
         let q_set: HashSet<&str> = search_stems.iter().map(|s| s.as_str()).collect();
         let neg_set: HashSet<&str> = parsed.excluded_stems.iter().map(|s| s.as_str()).collect();
-        for (exp_stem, weight) in expanded_stems {
-            if q_set.contains(exp_stem.as_str())
-                || neg_set.contains(exp_stem.as_str())
-                || *weight <= 0.01
-            {
-                continue;
-            }
-            let Some(doc_map) = self.postings.get(exp_stem) else {
-                continue;
-            };
-            let df = doc_map.len() as f64;
-            let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.05);
-            let boost = (*weight).clamp(0.0, 0.25);
-
-            for (&doc_id, posting) in doc_map {
-                if excluded_docs.contains(&doc_id) {
+        if !parsed.has_filters_only() {
+            for (exp_stem, weight) in expanded_stems {
+                if q_set.contains(exp_stem.as_str())
+                    || neg_set.contains(exp_stem.as_str())
+                    || *weight <= 0.01
+                {
                     continue;
                 }
-                if !parsed.phrases.is_empty() && !accs.contains_key(&doc_id) {
-                    continue;
-                }
-                let Some(doc) = self.docs.get(&doc_id) else {
+                let Some(doc_map) = self.postings.get(exp_stem) else {
                     continue;
                 };
-                if !doc_matches_filters(doc, &parsed) {
-                    continue;
+                let df = doc_map.len() as f64;
+                let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.05);
+                let boost = (*weight).clamp(0.0, 0.16);
+
+                for (&doc_id, posting) in doc_map {
+                    if excluded_docs.contains(&doc_id) {
+                        continue;
+                    }
+                    // Gate strictly on existing original-term eligibility.
+                    let Some(acc) = accs.get_mut(&doc_id) else {
+                        continue;
+                    };
+                    let Some(doc) = self.docs.get(&doc_id) else {
+                        continue;
+                    };
+                    let pseudo_tf = bm25f_pseudo_tf(
+                        posting,
+                        doc,
+                        &self.avg_lens,
+                        w_title,
+                        w_headings,
+                        w_anchor,
+                        w_url,
+                        w_body,
+                    );
+                    let term_score = boost * idf * ((pseudo_tf * (k1 + 1.0)) / (pseudo_tf + k1));
+                    acc.bm25f_exp += term_score;
+                    acc.expanded_hits += 1;
+                    acc.exp_terms.push(exp_stem.clone());
                 }
-                let pseudo_tf = bm25f_pseudo_tf(
-                    posting,
-                    doc,
-                    &self.avg_lens,
-                    w_title,
-                    w_headings,
-                    w_anchor,
-                    w_url,
-                    w_body,
-                );
-                let term_score = boost * idf * ((pseudo_tf * (k1 + 1.0)) / (pseudo_tf + k1));
-                let acc = accs.entry(doc_id).or_default();
-                acc.bm25f += term_score;
-                acc.expanded_hits += 1;
             }
         }
 
@@ -840,18 +906,27 @@ impl SearchIndex {
             let pagerank_norm =
                 (doc.pagerank.max(0.0).ln_1p() / max_pr.ln_1p().max(1e-6)).clamp(0.0, 1.0);
             let url_depth_score = 1.0 / (1.0 + doc.url_depth as f64 * 0.35);
-            let bm25f_norm = acc.bm25f / (acc.bm25f + 2.8);
+            let orig_bm25f_norm = acc.bm25f_orig / (acc.bm25f_orig + 2.8);
+            let exp_bm25f_norm = (acc.bm25f_exp / (acc.bm25f_exp + 2.8)).min(0.18);
+            let total_bm25f = (acc.bm25f_orig + acc.bm25f_exp.min(acc.bm25f_orig * 0.25))
+                / ((acc.bm25f_orig + acc.bm25f_exp.min(acc.bm25f_orig * 0.25)) + 2.8);
+            let query_coverage = (acc.matched_terms as f64 / q_len).clamp(0.0, 1.0);
 
             results.push(CandidateMatch {
                 doc_id,
-                bm25f: bm25f_norm,
+                bm25f: total_bm25f,
+                original_bm25f: orig_bm25f_norm,
+                expansion_bm25f: exp_bm25f_norm,
                 phrase_proximity,
                 title_coverage,
                 anchor_match,
                 pagerank_norm,
                 url_depth_score,
+                query_coverage,
                 matched_terms: acc.matched_terms,
                 expanded_hits: acc.expanded_hits,
+                original_terms_matched: acc.orig_terms,
+                expanded_terms_matched: acc.exp_terms,
             });
         }
         results

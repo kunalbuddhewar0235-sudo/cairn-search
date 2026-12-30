@@ -1,13 +1,15 @@
-//! High-level Cairn search engine facade (v0.2.0):
-//! WAL replay & compaction, retrieval candidate cache, Top-K partial sort,
-//! conditional-GET + sitemap crawling, instant answers, autocomplete, and safety checks.
+//! High-level Cairn search engine facade (v0.7.0):
+//! Strict isolation between permanent crawled corpus and query-keyed live result cache,
+//! WAL replay & compaction with provenance, query-conditioned Dory-2.0 ranker,
+//! reliable live-fallback evaluation, diagnostics, backup & explicit repair.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::crawler::{self, CrawlConfig, CrawlReport, CrawledPage};
 use crate::html::build_snippet;
-use crate::index::{CandidateMatch, DocId, Document, ParsedQuery, SearchIndex};
+use crate::index::{CandidateMatch, DocId, DocProvenance, Document, ParsedQuery, SearchIndex};
 use crate::instant::{compute_instant_answer, InstantAnswer};
 use crate::json::Json;
 use crate::learning::{
@@ -15,14 +17,181 @@ use crate::learning::{
 };
 use crate::live::{live_keyword_search, LiveSearchResult};
 use crate::safety::inspect_url_safety;
-use crate::storage::{load_state, save_state};
-use crate::text::fnv1a_64;
-use crate::wal::{append_wal, clear_wal, read_wal, wal_size_bytes, WalOp};
+use crate::storage::{load_state, peek_state_version, save_state, FORMAT_VERSION};
+use crate::text::{fnv1a_64, unique_stems};
+use crate::wal::{append_wal, clear_wal, inspect_wal, read_wal, wal_size_bytes, WalOp};
 
 const MAX_RETRIEVAL_CACHE: usize = 256;
+const MAX_LIVE_CACHE_QUERIES: usize = 128;
+const MAX_LIVE_RESULTS_PER_QUERY: usize = 24;
+const LIVE_CACHE_TTL_SECS: u64 = 1800; // 30 minutes
 const WAL_AUTO_COMPACT_BYTES: u64 = 4 * 1024 * 1024;
+const LIVE_DOC_ID_FLAG: u32 = 0x8000_0000;
 
-/// Single ranked search hit with optional per-feature explanation.
+/// Compute a deterministic, non-colliding transient DocId for a live URL.
+pub fn live_doc_id(url: &str) -> DocId {
+    LIVE_DOC_ID_FLAG | (fnv1a_64(url.as_bytes()) as u32 & 0x3FFF_FFFF)
+}
+
+/// Build a canonical, query-isolated cache key preserving operators, phrases, and exclusions.
+pub fn normalized_query_cache_key(query: &str) -> String {
+    let parsed = ParsedQuery::parse(query);
+    let mut pos = parsed.positive_stems;
+    pos.sort();
+    let mut neg = parsed.excluded_stems;
+    neg.sort();
+    let mut phrases: Vec<String> = parsed.phrases.into_iter().map(|p| p.join(" ")).collect();
+    phrases.sort();
+    let mut sites = parsed.site_filters;
+    sites.sort();
+    let mut inurl = parsed.inurl_filters;
+    inurl.sort();
+    let mut intitle = parsed.intitle_filters;
+    intitle.sort();
+    let mut fts = parsed.filetype_filters;
+    fts.sort();
+    let mut pfx = parsed.prefix_terms;
+    pfx.sort();
+    format!(
+        "p=[{}]|n=[{}]|ph=[{}]|s=[{}]|u=[{}]|t=[{}]|f=[{}]|x=[{}]",
+        pos.join(","),
+        neg.join(","),
+        phrases.join(";"),
+        sites.join(","),
+        inurl.join(","),
+        intitle.join(","),
+        fts.join(","),
+        pfx.join(","),
+    )
+}
+
+/// Temporary query-scoped live search hit kept strictly out of the permanent BM25F index.
+#[derive(Debug, Clone)]
+pub struct CachedLiveHit {
+    pub doc_id: DocId,
+    pub url: String,
+    pub title: String,
+    pub snippet: String,
+    pub source: String,
+    pub key_stems: Vec<String>,
+    pub fetched_at: u64,
+}
+
+#[derive(Debug, Clone)]
+struct LiveCacheEntry {
+    cached_at: u64,
+    hits: Vec<CachedLiveHit>,
+}
+
+/// Bounded, TTL-expiring, query-keyed live result cache preventing cross-query contamination.
+#[derive(Debug, Default, Clone)]
+pub struct LiveResultCache {
+    entries: HashMap<String, LiveCacheEntry>,
+    pub ttl_secs: u64,
+    pub max_queries: usize,
+}
+
+impl LiveResultCache {
+    pub fn new(max_queries: usize, ttl_secs: u64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            ttl_secs,
+            max_queries: max_queries.max(4),
+        }
+    }
+
+    pub fn insert(&mut self, query: &str, results: &[LiveSearchResult], now: u64) -> Vec<CachedLiveHit> {
+        let key = normalized_query_cache_key(query);
+        self.evict_expired(now);
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= self.max_queries
+            && let Some(oldest_k) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.cached_at)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_k);
+        }
+        let mut seen = HashSet::new();
+        let mut hits = Vec::new();
+        for item in results {
+            if hits.len() >= MAX_LIVE_RESULTS_PER_QUERY {
+                break;
+            }
+            if !inspect_url_safety(&item.url).safe_to_open {
+                continue;
+            }
+            let canon = item.url.trim().trim_end_matches('/').to_ascii_lowercase();
+            if !seen.insert(canon) {
+                continue;
+            }
+            let combined = format!("{} {}", item.title, item.snippet);
+            hits.push(CachedLiveHit {
+                doc_id: live_doc_id(&item.url),
+                url: item.url.clone(),
+                title: item.title.clone(),
+                snippet: item.snippet.clone(),
+                source: item.source.to_string(),
+                key_stems: unique_stems(&combined).into_iter().take(16).collect(),
+                fetched_at: now,
+            });
+        }
+        self.entries.insert(
+            key,
+            LiveCacheEntry {
+                cached_at: now,
+                hits: hits.clone(),
+            },
+        );
+        hits
+    }
+
+    pub fn get(&mut self, query: &str, now: u64) -> Option<Vec<CachedLiveHit>> {
+        let key = normalized_query_cache_key(query);
+        self.evict_expired(now);
+        self.entries.get(&key).map(|e| e.hits.clone())
+    }
+
+    pub fn key_stems_for(&self, doc_id: DocId) -> Option<Vec<String>> {
+        for entry in self.entries.values() {
+            if let Some(hit) = entry.hits.iter().find(|h| h.doc_id == doc_id) {
+                return Some(hit.key_stems.clone());
+            }
+        }
+        None
+    }
+
+    pub fn evict_expired(&mut self, now: u64) {
+        let ttl = self.ttl_secs;
+        self.entries
+            .retain(|_, e| now.saturating_sub(e.cached_at) < ttl);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Live retrieval trigger assessment returned with every search response.
+#[derive(Debug, Clone)]
+pub struct LiveDecision {
+    pub needs_live: bool,
+    pub confidence: f64,
+    pub strong_crawled_hits: usize,
+    pub crawled_hits: usize,
+    pub reason: &'static str,
+}
+
+/// Single ranked search hit with optional per-feature explanation and provenance.
 #[derive(Debug, Clone)]
 pub struct SearchHit {
     pub rank: usize,
@@ -38,7 +207,13 @@ pub struct SearchHit {
     pub contributions: [f64; NUM_FEATURES],
     pub matched_terms: usize,
     pub expanded_hits: usize,
+    pub original_terms_matched: Vec<String>,
+    pub expanded_terms_matched: Vec<String>,
+    pub query_coverage: f64,
     pub query_doc_ctr: f64,
+    pub provenance: DocProvenance,
+    pub is_live: bool,
+    pub source: String,
 }
 
 /// Complete response from executing a search query.
@@ -46,6 +221,7 @@ pub struct SearchHit {
 pub struct SearchResponse {
     pub query_id: u64,
     pub query: String,
+    pub query_key: String,
     pub total_matches: usize,
     pub hits: Vec<SearchHit>,
     pub expanded_terms: Vec<(String, f64)>,
@@ -54,6 +230,8 @@ pub struct SearchResponse {
     pub instant_answer: Option<InstantAnswer>,
     pub recurrent_loops: u8,
     pub adapted: bool,
+    pub needs_live: bool,
+    pub confidence: f64,
 }
 
 /// Instant suggestion bundle returned as the user types.
@@ -63,11 +241,42 @@ pub struct SuggestResponse {
     pub suggestions: Vec<String>,
 }
 
-/// Main Cairn engine combining the inverted index, online learner, WAL, and fast retrieval cache.
+/// Non-destructive diagnostic snapshot describing corpus provenance, WAL & learning health.
+#[derive(Debug, Clone)]
+pub struct DiagnosticReport {
+    pub snapshot_version: Option<u32>,
+    pub latest_version: u32,
+    pub total_docs: usize,
+    pub crawled_docs: usize,
+    pub legacy_unknown_docs: usize,
+    pub live_snapshot_docs: usize,
+    pub suspect_short_legacy_docs: usize,
+    pub wal_records: usize,
+    pub wal_bytes: u64,
+    pub wal_has_corrupt_tail: bool,
+    pub live_cache_queries: usize,
+    pub term_associations: usize,
+    pub reformulations: usize,
+    pub linear_weights_healthy: bool,
+    pub recurrent_weights_healthy: bool,
+}
+
+/// Summary of an explicit backup + repair/rebuild operation.
+#[derive(Debug, Clone)]
+pub struct RepairReport {
+    pub backup_path: Option<PathBuf>,
+    pub removed_legacy: usize,
+    pub removed_live_snapshots: usize,
+    pub remaining_docs: usize,
+    pub learning_reset: bool,
+}
+
+/// Main Cairn engine combining the permanent crawled index, isolated live cache, online learner, and WAL.
 pub struct CairnEngine {
     pub index: SearchIndex,
     pub learner: LearningEngine,
     pub state_path: Option<PathBuf>,
+    pub live_cache: LiveResultCache,
     retrieval_cache: HashMap<String, Vec<CandidateMatch>>,
 }
 
@@ -83,6 +292,7 @@ impl CairnEngine {
             index: SearchIndex::new(),
             learner: LearningEngine::new(),
             state_path,
+            live_cache: LiveResultCache::new(MAX_LIVE_CACHE_QUERIES, LIVE_CACHE_TTL_SECS),
             retrieval_cache: HashMap::new(),
         }
     }
@@ -124,7 +334,35 @@ impl CairnEngine {
                         etag: None,
                         last_modified: None,
                     };
-                    index.upsert_page(&page);
+                    // Legacy UpsertDoc records had no provenance; mark honestly as LegacyUnknown.
+                    index.upsert_page_with_provenance(&page, DocProvenance::LegacyUnknown);
+                    docs_dirty = true;
+                }
+                WalOp::UpsertDocV2 {
+                    url,
+                    title,
+                    description,
+                    headings,
+                    body,
+                    fetched_at,
+                    depth,
+                    provenance,
+                } => {
+                    let page = CrawledPage {
+                        url,
+                        title,
+                        description,
+                        headings,
+                        content_hash: fnv1a_64(body.as_bytes()),
+                        body,
+                        links: Vec::new(),
+                        fetched_at,
+                        status: 200,
+                        depth: depth.into(),
+                        etag: None,
+                        last_modified: None,
+                    };
+                    index.upsert_page_with_provenance(&page, DocProvenance::from_u8(provenance));
                     docs_dirty = true;
                 }
                 WalOp::Click {
@@ -152,12 +390,12 @@ impl CairnEngine {
                         index.finalize_incremental();
                         docs_dirty = false;
                     }
-                    if index.docs.contains_key(&doc_id) {
-                        let keys = index
-                            .doc_key_stems
-                            .get(&doc_id)
-                            .cloned()
-                            .unwrap_or_default();
+                    let keys = index
+                        .doc_key_stems
+                        .get(&doc_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    if index.docs.contains_key(&doc_id) || (doc_id & LIVE_DOC_ID_FLAG) != 0 {
                         let _ = learner.record_rating(query_id, doc_id, rating, &keys);
                     }
                 }
@@ -167,16 +405,18 @@ impl CairnEngine {
         if docs_dirty {
             index.finalize_incremental();
         }
+        let _ = learner.validate_or_rollback_weights();
 
         Ok(Self {
             index,
             learner,
             state_path: Some(path),
+            live_cache: LiveResultCache::new(MAX_LIVE_CACHE_QUERIES, LIVE_CACHE_TTL_SECS),
             retrieval_cache: HashMap::new(),
         })
     }
 
-    /// Persist full binary snapshot atomically and clear any replayed WAL.
+    /// Persist full binary snapshot atomically (backing up older schema versions) and clear WAL.
     pub fn save(&self) -> Result<(), String> {
         match &self.state_path {
             Some(path) => {
@@ -218,7 +458,7 @@ impl CairnEngine {
         (self.learner.crawl_priorities(&doc_urls), self.index.url_validators())
     }
 
-    /// Merge pages discovered by an external crawl into the index, preserving existing anchors.
+    /// Merge verified crawled pages into the permanent index, preserving existing anchors.
     pub fn apply_crawl_report(&mut self, report: &CrawlReport) {
         if report.pages.is_empty() {
             return;
@@ -234,7 +474,8 @@ impl CairnEngine {
             }
         }
         for page in &report.pages {
-            self.index.upsert_page(page);
+            self.index
+                .upsert_page_with_provenance(page, DocProvenance::Crawled);
             for link in &page.links {
                 if !link.nofollow && !link.anchor_text.trim().is_empty() {
                     let pair = (link.url.clone(), link.anchor_text.clone());
@@ -256,12 +497,111 @@ impl CairnEngine {
         report
     }
 
-    /// Execute a search with instant answers, query operators, retrieval caching, and partial Top-K sorting.
+    /// Assess whether local crawled results confidently answer `query` or live search is needed.
+    pub fn evaluate_live_need(&self, query: &str, resp: &SearchResponse) -> LiveDecision {
+        let parsed = ParsedQuery::parse(query);
+        if resp.instant_answer.is_some() || parsed.has_filters_only() || parsed.positive_stems.is_empty() {
+            return LiveDecision {
+                needs_live: false,
+                confidence: 1.0,
+                strong_crawled_hits: resp.hits.len(),
+                crawled_hits: resp.hits.len(),
+                reason: "instant_or_filter_query",
+            };
+        }
+        let n_stems = parsed.positive_stems.len();
+        let min_rel = match n_stems {
+            1 => 0.35,
+            2 => 0.45,
+            _ => 0.50,
+        };
+        let required_terms = if n_stems >= 4 {
+            (n_stems * 3).div_ceil(4)
+        } else {
+            n_stems
+        };
+        let crawled_hits = resp
+            .hits
+            .iter()
+            .filter(|h| !h.is_live && h.provenance == DocProvenance::Crawled)
+            .count();
+        let strong_crawled = resp
+            .hits
+            .iter()
+            .filter(|h| {
+                !h.is_live
+                    && h.provenance == DocProvenance::Crawled
+                    && h.matched_terms >= required_terms
+                    && h.features.0[0] >= min_rel
+            })
+            .count();
+        let confidence = ((strong_crawled as f64 / 3.0) * 0.65 + (crawled_hits as f64 / 6.0) * 0.35)
+            .clamp(0.0, 1.0);
+        if strong_crawled >= 2 && crawled_hits >= 5 {
+            LiveDecision {
+                needs_live: false,
+                confidence,
+                strong_crawled_hits: strong_crawled,
+                crawled_hits,
+                reason: "sufficient_verified_crawled_corpus",
+            }
+        } else if crawled_hits == 0 {
+            LiveDecision {
+                needs_live: true,
+                confidence: 0.0,
+                strong_crawled_hits: 0,
+                crawled_hits: 0,
+                reason: "no_verified_crawled_matches",
+            }
+        } else {
+            LiveDecision {
+                needs_live: true,
+                confidence,
+                strong_crawled_hits: strong_crawled,
+                crawled_hits,
+                reason: "sparse_or_partial_crawled_matches",
+            }
+        }
+    }
+
+    /// Execute a search combining verified corpus hits with any fresh, exact-query-keyed live cache hits.
     pub fn search(&mut self, query: &str, limit: usize, adapt: bool) -> SearchResponse {
+        self.search_internal(query, limit, adapt, None, None)
+    }
+
+    /// Cache live hits strictly under `query`'s normalized signature (NEVER inserts into main index)
+    /// and immediately return ranked combined results reusing `existing_query_id` when supplied.
+    pub fn apply_live_results_for_query(
+        &mut self,
+        existing_query_id: Option<u64>,
+        query: &str,
+        live_results: &[LiveSearchResult],
+        limit: usize,
+        adapt: bool,
+    ) -> SearchResponse {
+        let now = unix_now();
+        let cached = self.live_cache.insert(query, live_results, now);
+        self.search_internal(query, limit, adapt, Some(cached), existing_query_id)
+    }
+
+    /// Cache live results strictly in the bounded query-keyed live cache without polluting BM25F.
+    pub fn cache_live_results(&mut self, query: &str, live_results: &[LiveSearchResult]) -> usize {
+        self.live_cache.insert(query, live_results, unix_now()).len()
+    }
+
+    fn search_internal(
+        &mut self,
+        query: &str,
+        limit: usize,
+        adapt: bool,
+        live_override: Option<Vec<CachedLiveHit>>,
+        reuse_query_id: Option<u64>,
+    ) -> SearchResponse {
         let trimmed = query.trim();
         let instant_answer = compute_instant_answer(trimmed);
         let parsed_q = ParsedQuery::parse(trimmed);
         let q_stems = parsed_q.positive_stems.clone();
+        let query_key = normalized_query_cache_key(trimmed);
         let sig = if q_stems.is_empty() {
             String::new()
         } else {
@@ -277,10 +617,8 @@ impl CairnEngine {
             Vec::new()
         };
 
-        // Fast candidate cache keyed by query + expansion terms (invalidated on index/learning mutations).
         let cache_key = format!(
-            "{}|{:?}",
-            trimmed,
+            "{query_key}|{:?}",
             expanded_terms
                 .iter()
                 .map(|(t, w)| (t.as_str(), (*w * 100.0) as i32))
@@ -296,18 +634,25 @@ impl CairnEngine {
             self.retrieval_cache.insert(cache_key, computed.clone());
             computed
         };
-        let total_matches = candidates.len();
 
         let weights = if adapt {
             self.learner.weights
         } else {
             self.learner.initial_weights
         };
-
         let loops = self.learner.recurrent.loop_count;
-        let mut scored: Vec<(f64, f64, RankFeatures, [f64; NUM_FEATURES], CandidateMatch)> =
-            Vec::with_capacity(candidates.len());
 
+        #[allow(clippy::type_complexity)]
+        let mut scored: Vec<(
+            f64,
+            f64,
+            RankFeatures,
+            [f64; NUM_FEATURES],
+            CandidateMatch,
+            Option<CachedLiveHit>,
+        )> = Vec::with_capacity(candidates.len() + 16);
+
+        let mut seen_urls: HashSet<String> = HashSet::new();
         for cand in candidates {
             let Some(doc) = self.index.docs.get(&cand.doc_id) else {
                 continue;
@@ -318,7 +663,6 @@ impl CairnEngine {
                 .get(&cand.doc_id)
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
-
             let (ctr, global_q, dwell_q, recency, semantic, explore) = if adapt {
                 self.learner
                     .learned_features(&sig, &q_stems, cand.doc_id, key_stems, doc.fetched_at, now)
@@ -341,7 +685,6 @@ impl CairnEngine {
                 cand.url_depth_score,
                 explore,
             ]);
-
             let mut contributions = [0.0; NUM_FEATURES];
             let mut total_score = 0.0;
             for i in 0..NUM_FEATURES {
@@ -350,44 +693,169 @@ impl CairnEngine {
                 total_score += c;
             }
             let rec_delta = if adapt {
-                self.learner.recurrent.forward(&features.0, loops).0
+                self.learner
+                    .recurrent
+                    .forward_conditioned(&features.0, loops, cand.query_coverage)
+                    .0
             } else {
                 0.0
             };
             total_score += rec_delta;
-            scored.push((total_score, rec_delta, features, contributions, cand));
+            seen_urls.insert(doc.url.trim().trim_end_matches('/').to_ascii_lowercase());
+            scored.push((total_score, rec_delta, features, contributions, cand, None));
         }
 
-        // Elastic latent refinement pass (`k >= 2`): re-inject top concept stems from pass-1
-        // leaders back into remaining candidates so semantically related pages surface cleanly.
+        // Merge ONLY temporary live hits belonging to THIS exact normalized query key.
+        let active_live = live_override.or_else(|| self.live_cache.get(trimmed, now));
+        let has_live_results = active_live.as_ref().is_some_and(|v| !v.is_empty());
+        if let Some(live_hits) = active_live {
+            let q_len = q_stems.len().max(1) as f64;
+            for (rank_idx, lh) in live_hits.into_iter().enumerate() {
+                let canon = lh.url.trim().trim_end_matches('/').to_ascii_lowercase();
+                if seen_urls.contains(&canon) {
+                    continue;
+                }
+                let title_stems = unique_stems(&lh.title);
+                let body_stems = unique_stems(&format!("{} {}", lh.title, lh.snippet));
+                let orig_matched: Vec<String> = q_stems
+                    .iter()
+                    .filter(|s| body_stems.contains(*s))
+                    .cloned()
+                    .collect();
+                // Reject any live hit missing all original stems unless single-term / filter query.
+                if !q_stems.is_empty() && orig_matched.is_empty() {
+                    continue;
+                }
+                // Respect -exclude operators strictly on live hits too.
+                if parsed_q
+                    .excluded_stems
+                    .iter()
+                    .any(|neg| body_stems.contains(neg))
+                {
+                    continue;
+                }
+                let title_hits = q_stems.iter().filter(|s| title_stems.contains(*s)).count();
+                let cov = (orig_matched.len() as f64 / q_len).clamp(0.0, 1.0);
+                let title_cov = (title_hits as f64 / q_len).clamp(0.0, 1.0);
+                let source_bonus = match lh.source.as_str() {
+                    "wikipedia" | "mdn" | "ddg_instant" => 0.14,
+                    "bing" | "ddg" | "ddg_lite" | "mojeek" => 0.10,
+                    _ => 0.06,
+                };
+                let rank_decay = 1.0 / (1.0 + rank_idx as f64 * 0.12);
+                let bm25_est = (0.45 * cov + 0.30 * title_cov + 0.15 * rank_decay + source_bonus)
+                    .clamp(0.05, 0.96);
+                let (ctr, global_q, dwell_q, recency, semantic, explore) = if adapt {
+                    self.learner.learned_features(
+                        &sig,
+                        &q_stems,
+                        lh.doc_id,
+                        &lh.key_stems,
+                        lh.fetched_at,
+                        now,
+                    )
+                } else {
+                    (0.12, 0.0, 0.0, 1.0, 0.0, 0.0)
+                };
+                let features = RankFeatures([
+                    bm25_est,
+                    0.35 * cov,
+                    title_cov,
+                    0.0,
+                    0.5 * rank_decay,
+                    ctr,
+                    global_q,
+                    dwell_q,
+                    recency,
+                    semantic,
+                    0.5,
+                    explore,
+                ]);
+                let mut contributions = [0.0; NUM_FEATURES];
+                let mut total_score = 0.0;
+                for i in 0..NUM_FEATURES {
+                    let c = features.0[i] * weights[i];
+                    contributions[i] = c;
+                    total_score += c;
+                }
+                let rec_delta = if adapt {
+                    self.learner
+                        .recurrent
+                        .forward_conditioned(&features.0, loops, cov)
+                        .0
+                } else {
+                    0.0
+                };
+                total_score += rec_delta;
+                seen_urls.insert(canon);
+                let cand = CandidateMatch {
+                    doc_id: lh.doc_id,
+                    bm25f: bm25_est,
+                    original_bm25f: bm25_est,
+                    expansion_bm25f: 0.0,
+                    phrase_proximity: 0.35 * cov,
+                    title_coverage: title_cov,
+                    anchor_match: 0.0,
+                    pagerank_norm: 0.5 * rank_decay,
+                    url_depth_score: 0.5,
+                    query_coverage: cov,
+                    matched_terms: orig_matched.len(),
+                    expanded_hits: 0,
+                    original_terms_matched: orig_matched,
+                    expanded_terms_matched: Vec::new(),
+                };
+                scored.push((total_score, rec_delta, features, contributions, cand, Some(lh)));
+            }
+        }
+
+        let total_matches = scored.len();
+
+        // Bounded elastic latent refinement pass (`k >= 2`): gated by original query coverage
+        // so unrelated pages never get amplified.
         if adapt && loops >= 2 && scored.len() > 2 {
             scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let mut concept_counts: HashMap<&str, usize> = HashMap::new();
+            let mut concept_counts: HashMap<String, usize> = HashMap::new();
             for item in scored.iter().take(3) {
-                if let Some(ks) = self.index.doc_key_stems.get(&item.4.doc_id) {
-                    for s in ks.iter().take(8) {
+                if item.4.query_coverage < 0.5 {
+                    continue;
+                }
+                let ks = item
+                    .5
+                    .as_ref()
+                    .map(|l| l.key_stems.as_slice())
+                    .or_else(|| self.index.doc_key_stems.get(&item.4.doc_id).map(Vec::as_slice));
+                if let Some(stems) = ks {
+                    for s in stems.iter().take(8) {
                         if !q_stems.contains(s) {
-                            *concept_counts.entry(s.as_str()).or_insert(0) += 1;
+                            *concept_counts.entry(s.clone()).or_insert(0) += 1;
                         }
                     }
                 }
             }
-            let centroid: Vec<&str> = concept_counts
+            let centroid: Vec<String> = concept_counts
                 .into_iter()
                 .filter(|(_, c)| *c >= 2)
                 .map(|(s, _)| s)
                 .take(4)
                 .collect();
             if !centroid.is_empty() {
-                let loop_gain = 0.04 * (loops.saturating_sub(1) as f64);
+                let loop_gain = (0.03 * (loops.saturating_sub(1) as f64)).min(0.10);
                 for item in &mut scored {
-                    if let Some(ks) = self.index.doc_key_stems.get(&item.4.doc_id) {
+                    let ks = item
+                        .5
+                        .as_ref()
+                        .map(|l| l.key_stems.as_slice())
+                        .or_else(|| self.index.doc_key_stems.get(&item.4.doc_id).map(Vec::as_slice));
+                    if let Some(stems) = ks {
                         let overlap = centroid
                             .iter()
-                            .filter(|c| ks.iter().any(|s| s.as_str() == **c))
+                            .filter(|c| stems.iter().any(|s| s == *c))
                             .count();
                         if overlap > 0 {
-                            let boost = loop_gain * (overlap as f64 / centroid.len() as f64);
+                            let boost = (loop_gain
+                                * (overlap as f64 / centroid.len() as f64)
+                                * item.4.query_coverage)
+                                .min(0.12);
                             item.0 += boost;
                             item.1 += boost;
                         }
@@ -396,7 +864,6 @@ impl CairnEngine {
             }
         }
 
-        // Fast Top-K partial selection when total matches exceeds requested limit.
         let top_n = limit.clamp(1, 100);
         if scored.len() > top_n {
             scored.select_nth_unstable_by(top_n, |a, b| b.0.total_cmp(&a.0));
@@ -406,25 +873,55 @@ impl CairnEngine {
 
         let displayed_for_log: Vec<(DocId, RankFeatures)> = scored
             .iter()
-            .map(|(_, _, feat, _, cand)| (cand.doc_id, *feat))
+            .map(|(_, _, feat, _, cand, _)| (cand.doc_id, *feat))
             .collect();
 
         let query_id = if adapt && !q_stems.is_empty() {
-            self.learner.record_search(trimmed, displayed_for_log)
+            if let Some(existing_qid) = reuse_query_id.filter(|&id| id > 0) {
+                self.learner
+                    .update_displayed_snapshot(existing_qid, displayed_for_log);
+                existing_qid
+            } else {
+                self.learner.record_search(trimmed, displayed_for_log)
+            }
         } else {
             0
         };
 
         let mut hits = Vec::with_capacity(scored.len());
-        for (idx, (score, recurrent_delta, features, contributions, cand)) in
+        for (idx, (score, recurrent_delta, features, contributions, cand, live_meta)) in
             scored.into_iter().enumerate()
         {
-            if let Some(doc) = self.index.docs.get(&cand.doc_id) {
-                let learned = self
-                    .learner
-                    .doc_stats
-                    .get(&cand.doc_id)
-                    .is_some_and(|st| st.clicks > 0.01 || st.positive_votes > 0.01);
+            let learned = self
+                .learner
+                .query_doc_stats
+                .get(&sig)
+                .and_then(|m| m.get(&cand.doc_id))
+                .is_some_and(|st| st.clicks > 0.01 || st.positive_votes > 0.01);
+            if let Some(lh) = live_meta {
+                hits.push(SearchHit {
+                    rank: idx + 1,
+                    doc_id: cand.doc_id,
+                    url: lh.url,
+                    title: lh.title,
+                    snippet: lh.snippet,
+                    score,
+                    recurrent_delta,
+                    learned,
+                    pagerank: 0.0,
+                    features,
+                    contributions,
+                    matched_terms: cand.matched_terms,
+                    expanded_hits: cand.expanded_hits,
+                    original_terms_matched: cand.original_terms_matched,
+                    expanded_terms_matched: cand.expanded_terms_matched,
+                    query_coverage: cand.query_coverage,
+                    query_doc_ctr: features.0[5],
+                    provenance: DocProvenance::LiveSnapshot,
+                    is_live: true,
+                    source: lh.source,
+                });
+            } else if let Some(doc) = self.index.docs.get(&cand.doc_id) {
                 hits.push(SearchHit {
                     rank: idx + 1,
                     doc_id: cand.doc_id,
@@ -439,12 +936,17 @@ impl CairnEngine {
                     contributions,
                     matched_terms: cand.matched_terms,
                     expanded_hits: cand.expanded_hits,
+                    original_terms_matched: cand.original_terms_matched,
+                    expanded_terms_matched: cand.expanded_terms_matched,
+                    query_coverage: cand.query_coverage,
                     query_doc_ctr: features.0[5],
+                    provenance: doc.provenance,
+                    is_live: false,
+                    source: doc.provenance.as_str().to_string(),
                 });
             }
         }
 
-        // Fast BK-tree + trigram spelling suggestions for sparse queries.
         let mut spell_suggestions = Vec::new();
         if hits.len() < 3 && instant_answer.is_none() {
             for raw_word in trimmed.split_whitespace() {
@@ -470,9 +972,10 @@ impl CairnEngine {
             .map(|(stem, w)| (self.index.display_word(stem), *w))
             .collect();
 
-        SearchResponse {
+        let mut resp = SearchResponse {
             query_id,
             query: trimmed.to_string(),
+            query_key,
             total_matches,
             hits,
             expanded_terms: expanded_terms_display,
@@ -481,7 +984,21 @@ impl CairnEngine {
             instant_answer,
             recurrent_loops: loops,
             adapted: adapt,
-        }
+            needs_live: false,
+            confidence: 0.0,
+        };
+        let decision = self.evaluate_live_need(trimmed, &resp);
+        resp.needs_live = if has_live_results {
+            false
+        } else {
+            decision.needs_live
+        };
+        resp.confidence = if has_live_results {
+            decision.confidence.max(0.75)
+        } else {
+            decision.confidence
+        };
+        resp
     }
 
     /// Sub-millisecond autocomplete & instant-answer suggestions as the user types.
@@ -498,7 +1015,6 @@ impl CairnEngine {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
 
-        // 1. Matching document titles
         for doc in self.index.docs.values() {
             if doc.title.to_ascii_lowercase().contains(&low) && seen.insert(doc.title.clone()) {
                 out.push(doc.title.clone());
@@ -510,7 +1026,6 @@ impl CairnEngine {
                 }
             }
         }
-        // 2. Learned reformulations matching prefix
         for (_, to) in self.learner.reformulations.keys() {
             if to.to_ascii_lowercase().starts_with(&low) && seen.insert(to.clone()) {
                 out.push(to.clone());
@@ -522,7 +1037,6 @@ impl CairnEngine {
                 }
             }
         }
-        // 3. Fast BK-tree/trigram vocab prefix completions
         let last_word = low.split_whitespace().next_back().unwrap_or(&low);
         let leading = low
             .rsplit_once(char::is_whitespace)
@@ -549,7 +1063,7 @@ impl CairnEngine {
             .map(|p| (p.clone(), crate::storage::serialize_state(&self.index, &self.learner)))
     }
 
-    /// Record click feedback and append to WAL in O(1) microseconds (auto-compacting past threshold).
+    /// Record click feedback and append to WAL in O(1) microseconds (works for both crawled & cached live hits).
     pub fn record_click(
         &mut self,
         query_id: u64,
@@ -561,6 +1075,7 @@ impl CairnEngine {
             .doc_key_stems
             .get(&doc_id)
             .cloned()
+            .or_else(|| self.live_cache.key_stems_for(doc_id))
             .unwrap_or_default();
         let out = self
             .learner
@@ -610,14 +1125,22 @@ impl CairnEngine {
         doc_id: DocId,
         rating: i32,
     ) -> Result<FeedbackOutcome, String> {
-        if !self.index.docs.contains_key(&doc_id) {
-            return Err(format!("doc_id {doc_id} not found in index"));
+        let in_live = self.live_cache.key_stems_for(doc_id);
+        let in_recent = query_id.is_some_and(|qid| {
+            self.learner
+                .recent_queries
+                .iter()
+                .any(|q| q.query_id == qid && q.displayed.iter().any(|(d, _)| *d == doc_id))
+        });
+        if !self.index.docs.contains_key(&doc_id) && in_live.is_none() && !in_recent {
+            return Err(format!("doc_id {doc_id} not found in index or live cache"));
         }
         let key_stems = self
             .index
             .doc_key_stems
             .get(&doc_id)
             .cloned()
+            .or(in_live)
             .unwrap_or_default();
         let out = self
             .learner
@@ -656,8 +1179,9 @@ impl CairnEngine {
         self.retrieval_cache.clear();
     }
 
-    /// Ingest live web keyword search hits into the local BM25F + PageRank index so Cairn
-    /// can answer any fresh query immediately and keep learning from user clicks offline.
+    /// Legacy permanent snapshot helper: tags inserted entries explicitly as `DocProvenance::LiveSnapshot`
+    /// and writes `UpsertDocV2`. Default live searches MUST use `cache_live_results` /
+    /// `apply_live_results_for_query` instead so temporary SERP hits never pollute the BM25F corpus.
     pub fn ingest_live_results(&mut self, results: &[LiveSearchResult]) -> usize {
         if results.is_empty() {
             return 0;
@@ -696,11 +1220,12 @@ impl CairnEngine {
                 etag: None,
                 last_modified: None,
             };
-            self.index.upsert_page(&page);
+            self.index
+                .upsert_page_with_provenance(&page, DocProvenance::LiveSnapshot);
             if let Some(path) = &self.state_path {
                 let _ = append_wal(
                     path,
-                    &WalOp::UpsertDoc {
+                    &WalOp::UpsertDocV2 {
                         url: page.url,
                         title: page.title,
                         description: page.description,
@@ -708,6 +1233,7 @@ impl CairnEngine {
                         body: page.body,
                         fetched_at: page.fetched_at,
                         depth: page.depth.min(u8::MAX as usize) as u8,
+                        provenance: DocProvenance::LiveSnapshot.as_u8(),
                     },
                 );
             }
@@ -725,14 +1251,124 @@ impl CairnEngine {
         added
     }
 
-    /// Query live public web search sources, ingest hits into Cairn's local index, and save.
+    /// Query live public web search sources and store them strictly in the isolated query-keyed live cache.
     pub fn live_search_and_learn(&mut self, query: &str, limit: usize) -> usize {
         let hits = live_keyword_search(query, limit);
-        let added = self.ingest_live_results(&hits);
-        if added > 0 {
-            let _ = self.save();
+        self.cache_live_results(query, &hits)
+    }
+
+    /// Non-destructive diagnostic inspecting provenance, legacy contamination signs, WAL, and learning health.
+    pub fn diagnose(&self) -> DiagnosticReport {
+        let snapshot_version = self
+            .state_path
+            .as_deref()
+            .and_then(|p| peek_state_version(p).ok());
+        let (wal_records, wal_bytes, wal_has_corrupt_tail) = self
+            .state_path
+            .as_deref()
+            .map(inspect_wal)
+            .unwrap_or((0, 0, false));
+        let mut crawled_docs = 0usize;
+        let mut legacy_unknown_docs = 0usize;
+        let mut live_snapshot_docs = 0usize;
+        let mut suspect_short_legacy_docs = 0usize;
+        for doc in self.index.docs.values() {
+            match doc.provenance {
+                DocProvenance::Crawled => crawled_docs += 1,
+                DocProvenance::LegacyUnknown => {
+                    legacy_unknown_docs += 1;
+                    if doc.body.len() < 360 && doc.outgoing_urls.is_empty() && doc.incoming_anchors.is_empty() {
+                        suspect_short_legacy_docs += 1;
+                    }
+                }
+                DocProvenance::LiveSnapshot => live_snapshot_docs += 1,
+            }
         }
-        added
+        let linear_weights_healthy = self
+            .learner
+            .weights
+            .iter()
+            .all(|w| w.is_finite() && w.abs() <= 10.0)
+            && self.learner.weights[0] >= 1.0;
+
+        DiagnosticReport {
+            snapshot_version,
+            latest_version: FORMAT_VERSION,
+            total_docs: self.index.docs.len(),
+            crawled_docs,
+            legacy_unknown_docs,
+            live_snapshot_docs,
+            suspect_short_legacy_docs,
+            wal_records,
+            wal_bytes,
+            wal_has_corrupt_tail,
+            live_cache_queries: self.live_cache.len(),
+            term_associations: self.learner.term_associations.values().map(HashMap::len).sum(),
+            reformulations: self.learner.reformulations.len(),
+            linear_weights_healthy,
+            recurrent_weights_healthy: self.learner.recurrent.is_healthy(),
+        }
+    }
+
+    /// Explicit backup + repair/rebuild command. Never runs destructively without caller flags.
+    pub fn repair_index(
+        &mut self,
+        drop_legacy: bool,
+        drop_live_snapshots: bool,
+        reset_learning: bool,
+    ) -> Result<RepairReport, String> {
+        let backup_path = if let Some(path) = &self.state_path
+            && path.exists()
+        {
+            let mut bak_name = path.as_os_str().to_os_string();
+            bak_name.push(format!(".repair-{}.bak", unix_now()));
+            let bak = PathBuf::from(bak_name);
+            fs::copy(path, &bak).map_err(|e| format!("backup failed: {e}"))?;
+            Some(bak)
+        } else {
+            None
+        };
+
+        let to_remove: Vec<(DocId, DocProvenance)> = self
+            .index
+            .docs
+            .iter()
+            .filter_map(|(&id, doc)| match doc.provenance {
+                DocProvenance::LegacyUnknown if drop_legacy => Some((id, doc.provenance)),
+                DocProvenance::LiveSnapshot if drop_live_snapshots => Some((id, doc.provenance)),
+                _ => None,
+            })
+            .collect();
+
+        let mut removed_legacy = 0usize;
+        let mut removed_live_snapshots = 0usize;
+        for (id, prov) in to_remove {
+            if self.index.remove_doc(id) {
+                match prov {
+                    DocProvenance::LegacyUnknown => removed_legacy += 1,
+                    DocProvenance::LiveSnapshot => removed_live_snapshots += 1,
+                    DocProvenance::Crawled => {}
+                }
+            }
+        }
+        self.index.rebuild_all();
+        self.retrieval_cache.clear();
+        self.live_cache.clear();
+
+        if reset_learning {
+            self.learner.reset();
+        }
+        if self.state_path.is_some() {
+            self.save()?;
+        }
+
+        Ok(RepairReport {
+            backup_path,
+            removed_legacy,
+            removed_live_snapshots,
+            remaining_docs: self.index.docs.len(),
+            learning_reset: reset_learning,
+        })
     }
 
     pub fn document(&self, doc_id: DocId) -> Option<&Document> {
@@ -740,15 +1376,21 @@ impl CairnEngine {
     }
 
     pub fn stats_json(&self) -> Json {
+        let diag = self.diagnose();
         let mut root = Json::object();
         root.insert("version", Json::String(env!("CARGO_PKG_VERSION").to_string()));
         root.insert("documents", Json::Number(self.index.doc_count() as f64));
+        root.insert("crawled_docs", Json::Number(diag.crawled_docs as f64));
+        root.insert("legacy_unknown_docs", Json::Number(diag.legacy_unknown_docs as f64));
+        root.insert("live_snapshot_docs", Json::Number(diag.live_snapshot_docs as f64));
+        root.insert("live_cache_queries", Json::Number(diag.live_cache_queries as f64));
         root.insert("unique_terms", Json::Number(self.index.term_count() as f64));
         root.insert("vocabulary_size", Json::Number(self.index.vocab.len() as f64));
         root.insert("wal_bytes", Json::Number(self.wal_bytes() as f64));
         root.insert("tls_backend", Json::String(tls_backend_name().to_string()));
         root.insert("recurrent_loops", Json::Number(self.learner.recurrent.loop_count as f64));
         root.insert("recurrent_updates", Json::Number(self.learner.recurrent.updates as f64));
+        root.insert("recurrent_healthy", Json::Bool(diag.recurrent_weights_healthy));
         root.insert("total_searches", Json::Number(self.learner.total_searches as f64));
         root.insert("total_clicks", Json::Number(self.learner.total_clicks as f64));
         root.insert("total_ratings", Json::Number(self.learner.total_ratings as f64));
@@ -826,7 +1468,10 @@ impl CairnEngine {
         let mut root = Json::object();
         root.insert("query_id", Json::Number(resp.query_id as f64));
         root.insert("query", Json::String(resp.query.clone()));
+        root.insert("query_key", Json::String(resp.query_key.clone()));
         root.insert("adapted", Json::Bool(resp.adapted));
+        root.insert("needs_live", Json::Bool(resp.needs_live));
+        root.insert("confidence", Json::Number(round4(resp.confidence)));
         root.insert("recurrent_loops", Json::Number(resp.recurrent_loops as f64));
         root.insert("total_matches", Json::Number(resp.total_matches as f64));
 
@@ -884,8 +1529,12 @@ impl CairnEngine {
                 o.insert("learned", Json::Bool(h.learned));
                 o.insert("pagerank", Json::Number(round4(h.pagerank)));
                 o.insert("query_doc_ctr", Json::Number(round4(h.query_doc_ctr)));
+                o.insert("query_coverage", Json::Number(round4(h.query_coverage)));
                 o.insert("matched_terms", Json::Number(h.matched_terms as f64));
                 o.insert("expanded_hits", Json::Number(h.expanded_hits as f64));
+                o.insert("provenance", Json::String(h.provenance.as_str().to_string()));
+                o.insert("is_live", Json::Bool(h.is_live));
+                o.insert("source", Json::String(h.source.clone()));
                 if explain {
                     let mut feat_obj = Json::object();
                     let mut contrib_obj = Json::object();
@@ -896,6 +1545,24 @@ impl CairnEngine {
                     }
                     o.insert("features", feat_obj);
                     o.insert("contributions", contrib_obj);
+                    o.insert(
+                        "original_terms_matched",
+                        Json::Array(
+                            h.original_terms_matched
+                                .iter()
+                                .map(|s| Json::String(s.clone()))
+                                .collect(),
+                        ),
+                    );
+                    o.insert(
+                        "expanded_terms_matched",
+                        Json::Array(
+                            h.expanded_terms_matched
+                                .iter()
+                                .map(|s| Json::String(s.clone()))
+                                .collect(),
+                        ),
+                    );
                 }
                 o
             })
@@ -912,6 +1579,7 @@ impl CairnEngine {
         o.insert("title", Json::String(doc.title.clone()));
         o.insert("description", Json::String(doc.description.clone()));
         o.insert("headings", Json::String(doc.headings.clone()));
+        o.insert("provenance", Json::String(doc.provenance.as_str().to_string()));
         o.insert("pagerank", Json::Number(round4(doc.pagerank)));
         o.insert("incoming_anchor_count", Json::Number(doc.incoming_anchors.len() as f64));
         o.insert("outgoing_link_count", Json::Number(doc.outgoing_urls.len() as f64));

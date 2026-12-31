@@ -355,7 +355,9 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
             if self.pos == frac_start {
-                return Err(format!("missing fraction digits in JSON number at byte {start}"));
+                return Err(format!(
+                    "missing fraction digits in JSON number at byte {start}"
+                ));
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
@@ -368,7 +370,9 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
             if self.pos == exp_start {
-                return Err(format!("missing exponent digits in JSON number at byte {start}"));
+                return Err(format!(
+                    "missing exponent digits in JSON number at byte {start}"
+                ));
             }
         }
         let slice = &self.input[start..self.pos];
@@ -384,7 +388,9 @@ impl<'a> Parser<'a> {
     fn enter_nested(&mut self) -> Result<(), String> {
         self.depth += 1;
         if self.depth > MAX_JSON_DEPTH {
-            return Err(format!("JSON nesting exceeded max depth ({MAX_JSON_DEPTH})"));
+            return Err(format!(
+                "JSON nesting exceeded max depth ({MAX_JSON_DEPTH})"
+            ));
         }
         Ok(())
     }
@@ -457,7 +463,8 @@ mod tests {
 
     #[test]
     fn roundtrip_json() {
-        let raw = r#"{"query":"rust \"beta\"","limit":10,"ok":true,"tags":["fast","safe"],"empty":null}"#;
+        let raw =
+            r#"{"query":"rust \"beta\"","limit":10,"ok":true,"tags":["fast","safe"],"empty":null}"#;
         let parsed = Json::parse(raw).unwrap();
         assert_eq!(parsed.get("query").unwrap().as_str(), Some("rust \"beta\""));
         assert_eq!(parsed.get("limit").unwrap().as_u64(), Some(10));

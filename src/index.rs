@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use crate::crawler::CrawledPage;
 use crate::spell::SpellIndex;
 use crate::text::{tokenize, unique_stems};
-use crate::url::{url_searchable_text, ParsedUrl};
+use crate::url::{ParsedUrl, url_searchable_text};
 
 pub type DocId = u32;
 
@@ -159,10 +159,8 @@ impl ParsedQuery {
                 if i < chars.len() {
                     i += 1;
                 }
-                let p_stems: Vec<String> = tokenize(&phrase_text)
-                    .into_iter()
-                    .map(|t| t.stem)
-                    .collect();
+                let p_stems: Vec<String> =
+                    tokenize(&phrase_text).into_iter().map(|t| t.stem).collect();
                 if !p_stems.is_empty() {
                     for s in &p_stems {
                         positive_raw.push(s.clone());
@@ -945,7 +943,11 @@ impl SearchIndex {
             };
             let prox_title = proximity_score(&acc.title_pos_sets);
             let prox_body = proximity_score(&acc.body_pos_sets);
-            let phrase_bonus = if !parsed.phrases.is_empty() { 0.45 } else { 0.0 };
+            let phrase_bonus = if !parsed.phrases.is_empty() {
+                0.45
+            } else {
+                0.0
+            };
             let phrase_proximity = (prox_title * 1.2 + prox_body * 0.7 + phrase_bonus).min(1.5);
             let title_coverage = acc.title_hits as f64 / q_len;
             let anchor_match = acc.anchor_hits as f64 / q_len;
@@ -1107,7 +1109,13 @@ fn bm25f_pseudo_tf(
         }
     };
     w_title * norm(p.tf_title as f64, doc.title_len as f64, avg.title, 0.5)
-        + w_headings * norm(p.tf_headings as f64, doc.headings_len as f64, avg.headings, 0.55)
+        + w_headings
+            * norm(
+                p.tf_headings as f64,
+                doc.headings_len as f64,
+                avg.headings,
+                0.55,
+            )
         + w_anchor * norm(p.tf_anchor as f64, doc.anchor_len as f64, avg.anchor, 0.5)
         + w_url * norm(p.tf_url as f64, doc.url_len as f64, avg.url, 0.35)
         + w_body * norm(p.tf_body as f64, doc.body_len as f64, avg.body, 0.75)
@@ -1134,7 +1142,11 @@ fn proximity_score(pos_sets: &[&[u16]]) -> f64 {
             }
         }
         if best_gap < u16::MAX {
-            let order_bonus = if exact_order && best_gap == 1 { 1.0 } else { 0.7 };
+            let order_bonus = if exact_order && best_gap == 1 {
+                1.0
+            } else {
+                0.7
+            };
             pair_scores += order_bonus / (best_gap as f64);
             pairs += 1;
         }
@@ -1178,9 +1190,24 @@ mod tests {
     #[test]
     fn pagerank_favors_linked_hub() {
         let mut idx = SearchIndex::new();
-        let a = make_page("http://local/a", "Rust Guide", "Learn Rust systems", vec![("http://local/hub", "rust hub")]);
-        let b = make_page("http://local/b", "Rust Notes", "Rust safety notes", vec![("http://local/hub", "best hub")]);
-        let hub = make_page("http://local/hub", "Rust Reference", "Complete Rust language guide", vec![]);
+        let a = make_page(
+            "http://local/a",
+            "Rust Guide",
+            "Learn Rust systems",
+            vec![("http://local/hub", "rust hub")],
+        );
+        let b = make_page(
+            "http://local/b",
+            "Rust Notes",
+            "Rust safety notes",
+            vec![("http://local/hub", "best hub")],
+        );
+        let hub = make_page(
+            "http://local/hub",
+            "Rust Reference",
+            "Complete Rust language guide",
+            vec![],
+        );
         let mut anchors = Vec::new();
         for p in [&a, &b, &hub] {
             idx.upsert_page(p);
@@ -1195,8 +1222,18 @@ mod tests {
     #[test]
     fn supports_full_query_operator_suite() {
         let mut idx = SearchIndex::new();
-        idx.upsert_page(&make_page("http://docs.example/guide.html", "Rust Web", "Building a safe rust crawler.", vec![]));
-        idx.upsert_page(&make_page("http://blog.other/notes.md", "Other Guide", "Crawler patterns for rust systems.", vec![]));
+        idx.upsert_page(&make_page(
+            "http://docs.example/guide.html",
+            "Rust Web",
+            "Building a safe rust crawler.",
+            vec![],
+        ));
+        idx.upsert_page(&make_page(
+            "http://blog.other/notes.md",
+            "Other Guide",
+            "Crawler patterns for rust systems.",
+            vec![],
+        ));
         idx.finalize_graph(&[]);
 
         assert_eq!(idx.retrieve_candidates("\"rust crawler\"", &[]).len(), 1);

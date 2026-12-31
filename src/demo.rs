@@ -3,8 +3,8 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -110,8 +110,12 @@ fn serve_demo_conn(mut stream: TcpStream) {
     }
 
     let etag = format!("\"demo-{}\"", cairn_etag(path));
-    if path != "/robots.txt" && path != "/old-ranking" && if_none_match.as_deref() == Some(etag.as_str()) {
-        let resp = format!("HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nConnection: close\r\n\r\n");
+    if path != "/robots.txt"
+        && path != "/old-ranking"
+        && if_none_match.as_deref() == Some(etag.as_str())
+    {
+        let resp =
+            format!("HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nConnection: close\r\n\r\n");
         let _ = stream.write_all(resp.as_bytes());
         let _ = stream.flush();
         return;

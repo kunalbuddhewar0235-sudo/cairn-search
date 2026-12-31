@@ -45,7 +45,10 @@ pub fn inspect_url_safety(raw: &str) -> UrlSafetyReport {
     if parsed.host.contains("xn--") {
         return UrlSafetyReport {
             safe_to_open: true,
-            warning: Some("Internationalized (punycode) domain — verify spelling to avoid homograph phishing".to_string()),
+            warning: Some(
+                "Internationalized (punycode) domain — verify spelling to avoid homograph phishing"
+                    .to_string(),
+            ),
         };
     }
 
@@ -77,10 +80,7 @@ impl RateLimiter {
             self.buckets
                 .retain(|_, (_, last)| now.duration_since(*last).as_secs() < 120);
         }
-        let (tokens, last) = self
-            .buckets
-            .entry(ip)
-            .or_insert((self.capacity, now));
+        let (tokens, last) = self.buckets.entry(ip).or_insert((self.capacity, now));
         let elapsed = now.duration_since(*last).as_secs_f64();
         *tokens = (*tokens + elapsed * self.refill_per_sec).min(self.capacity);
         *last = now;

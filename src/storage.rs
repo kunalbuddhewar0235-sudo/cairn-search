@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::index::{DocId, DocProvenance, Document, SearchIndex};
 use crate::learning::{
-    FeedbackStat, LastQueryState, LearningEngine, QuerySnapshot, RankFeatures, NUM_FEATURES,
+    FeedbackStat, LastQueryState, LearningEngine, NUM_FEATURES, QuerySnapshot, RankFeatures,
 };
 use crate::text::fnv1a_64;
 
@@ -172,8 +172,12 @@ pub fn write_state_bytes(path: &Path, buf: &[u8]) -> Result<(), String> {
     }
     let tmp_path = path.with_extension("cairn.tmp");
     {
-        let mut f = File::create(&tmp_path)
-            .map_err(|e| format!("failed to create temp state file {}: {e}", tmp_path.display()))?;
+        let mut f = File::create(&tmp_path).map_err(|e| {
+            format!(
+                "failed to create temp state file {}: {e}",
+                tmp_path.display()
+            )
+        })?;
         f.write_all(buf)
             .map_err(|e| format!("failed to write state file: {e}"))?;
         f.sync_all()
@@ -224,7 +228,11 @@ pub fn backup_before_migration(path: &Path) -> Result<Option<PathBuf>, String> {
 }
 
 /// Persist both the search index and online learning state atomically, backing up older formats first.
-pub fn save_state(path: &Path, index: &SearchIndex, learner: &LearningEngine) -> Result<(), String> {
+pub fn save_state(
+    path: &Path,
+    index: &SearchIndex,
+    learner: &LearningEngine,
+) -> Result<(), String> {
     let _ = backup_before_migration(path)?;
     let bytes = serialize_state(index, learner);
     write_state_bytes(path, &bytes)
@@ -564,7 +572,9 @@ impl<'a> Cursor<'a> {
     fn read_count(&mut self, max: usize, label: &str) -> Result<usize, String> {
         let n = self.read_u32()? as usize;
         if n > max {
-            return Err(format!("state field '{label}' count {n} exceeds limit {max}"));
+            return Err(format!(
+                "state field '{label}' count {n} exceeds limit {max}"
+            ));
         }
         Ok(n)
     }

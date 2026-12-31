@@ -1,36 +1,82 @@
-//! Zero-API-key multi-source live keyword web search & cross-provider relevance reranker.
+//! Multi-source live keyword web search & weighted Reciprocal Rank Fusion (RRF) reranker.
 //!
-//! When Cairn's local learned index has sparse or partial matches, Cairn queries diverse
-//! public web & knowledge sources concurrently under a shared deadline:
-//!   - General web SERPs: DuckDuckGo HTML, Bing HTML, DuckDuckGo Lite, Mojeek HTML
+//! Combines keyless public sources with optional user-configured API keys (never scraping
+//! CAPTCHA-gated Google SERPs or bypassing anti-bot gates):
+//!   - General web SERPs: DuckDuckGo HTML/Lite, Bing HTML, Mojeek HTML,
+//!     optional Brave Search API (`CAIRN_BRAVE_API_KEY`),
+//!     optional Google Programmable Search JSON API (`CAIRN_GOOGLE_API_KEY` + `CAIRN_GOOGLE_CX`)
+//!   - News & freshness: Google News RSS (keyless official RSS feed)
 //!   - Reference & instant facts: DuckDuckGo Instant Answer, Wikipedia Search/OpenSearch, Wikidata
-//!   - Rich community & developer sources: Hacker News Algolia, GitHub Repos, MDN (web-dev queries)
+//!   - Autocomplete & related queries: DuckDuckGo Autocomplete + Google Public Suggest
+//!   - Developer/community sources: Hacker News Algolia, GitHub Repos, MDN (web-dev queries)
 //!
-//! Every candidate is safety-checked via `inspect_url_safety`, deduplicated with multi-source
-//! consensus boosting, filtered by core-token relevance (dropping off-topic / decoy hits),
-//! reranked by exact-phrase + title/snippet/URL coverage + provider quality + domain diversity,
-//! and ingested into Cairn's local BM25F + PageRank index so future queries improve over time.
+//! Every candidate is safety-checked via `inspect_url_safety`, URL-canonicalized (stripping
+//! tracking params), fused via weighted RRF (`k = 60`) with multi-engine consensus boosting,
+//! filtered by core-token relevance, and reranked for precision and domain diversity.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::html::decode_entities;
-use crate::http_client::{fetch, HttpConfig};
+use crate::http_client::{HttpConfig, fetch};
 use crate::json::Json;
 use crate::safety::inspect_url_safety;
-use crate::url::{percent_decode, ParsedUrl};
+use crate::url::{ParsedUrl, percent_decode};
 
-const LIVE_TOTAL_DEADLINE: Duration = Duration::from_millis(4000);
-const LIVE_PROVIDER_TIMEOUT: Duration = Duration::from_millis(2800);
-const LIVE_GRACE_WINDOW: Duration = Duration::from_millis(550);
-const LIVE_WORKER_THREADS: usize = 6;
+const LIVE_TOTAL_DEADLINE: Duration = Duration::from_millis(3600);
+const LIVE_PROVIDER_TIMEOUT: Duration = Duration::from_millis(2400);
+const LIVE_GRACE_WINDOW: Duration = Duration::from_millis(480);
+const LIVE_WORKER_THREADS: usize = 8;
 const PROVIDER_CACHE_MAX_ENTRIES: usize = 64;
 const PROVIDER_CACHE_TTL: Duration = Duration::from_secs(300);
+const RRF_K: f64 = 60.0;
 
-type ProviderCacheMap = HashMap<String, (Instant, Vec<LiveSearchResult>)>;
+type ProviderCacheMap = HashMap<String, (Instant, LiveSearchBundle)>;
+
+/// Optional user-supplied API keys for official Brave Search & Google CSE APIs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveProviderKeys {
+    pub brave_api_key: Option<String>,
+    pub google_api_key: Option<String>,
+    pub google_cx: Option<String>,
+}
+
+impl LiveProviderKeys {
+    pub fn from_env() -> Self {
+        let non_empty = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        Self {
+            brave_api_key: non_empty("CAIRN_BRAVE_API_KEY"),
+            google_api_key: non_empty("CAIRN_GOOGLE_API_KEY"),
+            google_cx: non_empty("CAIRN_GOOGLE_CX"),
+        }
+    }
+
+    pub fn has_brave(&self) -> bool {
+        self.brave_api_key.as_deref().is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn has_google_cse(&self) -> bool {
+        self.google_api_key
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+            && self.google_cx.as_deref().is_some_and(|s| !s.is_empty())
+    }
+}
+
+/// Fused live search results plus autocomplete / related query suggestions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveSearchBundle {
+    pub results: Vec<LiveSearchResult>,
+    pub suggestions: Vec<String>,
+}
 
 fn provider_cache() -> &'static Mutex<ProviderCacheMap> {
     static CACHE: OnceLock<Mutex<ProviderCacheMap>> = OnceLock::new();
@@ -75,11 +121,27 @@ pub fn live_keyword_search_cancellable(
     limit: usize,
     cancel: &AtomicBool,
 ) -> Vec<LiveSearchResult> {
+    live_keyword_search_bundle_cancellable(query, limit, cancel, &LiveProviderKeys::from_env())
+        .results
+}
+
+/// Cancellable multi-engine live search returning both RRF-fused results and related suggestions.
+pub fn live_keyword_search_bundle_cancellable(
+    query: &str,
+    limit: usize,
+    cancel: &AtomicBool,
+    keys: &LiveProviderKeys,
+) -> LiveSearchBundle {
     let trimmed = query.trim();
     if trimmed.is_empty() || limit == 0 || cancel.load(Ordering::Acquire) {
-        return Vec::new();
+        return LiveSearchBundle::default();
     }
-    let cache_key = format!("{}|{limit}", trimmed.to_ascii_lowercase());
+    let key_tag = format!(
+        "{}{}",
+        u8::from(keys.has_brave()),
+        u8::from(keys.has_google_cse())
+    );
+    let cache_key = format!("{}|{limit}|{key_tag}", trimmed.to_ascii_lowercase());
     if let Ok(guard) = provider_cache().lock()
         && let Some((ts, cached)) = guard.get(&cache_key)
         && ts.elapsed() < PROVIDER_CACHE_TTL
@@ -96,23 +158,66 @@ pub fn live_keyword_search_cancellable(
     let subject_encoded = percent_encode_component(&subject_query);
     let is_web_dev = looks_like_web_dev_query(&core_terms);
     let is_tech = is_web_dev || looks_like_tech_query(&core_terms);
+    let is_news = looks_like_news_query(&core_terms);
 
     let web_cfg = HttpConfig {
-        user_agent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-            .to_string(),
+        user_agent: "Mozilla/5.0 (Linux; Android 15; Mobile) CairnSearch/0.8".to_string(),
         timeout: LIVE_PROVIDER_TIMEOUT,
         max_body_bytes: 1_800_000,
         max_redirects: 4,
         enable_openssl_tls: true,
         block_private_ips: true,
+        extra_headers: Vec::new(),
     };
     let api_cfg = HttpConfig {
-        user_agent: "CairnSearch/0.7 (+https://github.com/kunalbuddhewar0235-sudo/cairn-search)"
+        user_agent: "CairnSearch/0.8 (+https://github.com/kunalbuddhewar0235-sudo/cairn-search)"
             .to_string(),
         ..web_cfg.clone()
     };
 
-    let mut jobs: Vec<SearchJob> = vec![
+    let mut jobs: Vec<SearchJob> = Vec::with_capacity(16);
+
+    // Optional official Brave Search API (when user provides CAIRN_BRAVE_API_KEY).
+    if let Some(brave_key) = keys.brave_api_key.as_deref()
+        && !brave_key.is_empty()
+    {
+        let mut brave_cfg = api_cfg.clone();
+        brave_cfg.extra_headers = vec![
+            ("X-Subscription-Token".to_string(), brave_key.to_string()),
+            ("Accept".to_string(), "application/json".to_string()),
+        ];
+        jobs.push(SearchJob {
+            prio: 0,
+            url: format!(
+                "https://api.search.brave.com/res/v1/web/search?q={encoded}&count={}",
+                limit.clamp(6, 15)
+            ),
+            cfg: brave_cfg,
+            parser_id: 11,
+            is_primary_web: true,
+        });
+    }
+
+    // Optional official Google Programmable Search JSON API (key + CX required).
+    if let (Some(g_key), Some(g_cx)) = (keys.google_api_key.as_deref(), keys.google_cx.as_deref())
+        && !g_key.is_empty()
+        && !g_cx.is_empty()
+    {
+        jobs.push(SearchJob {
+            prio: 0,
+            url: format!(
+                "https://www.googleapis.com/customsearch/v1?key={}&cx={}&q={encoded}&num={}",
+                percent_encode_component(g_key),
+                percent_encode_component(g_cx),
+                limit.clamp(5, 10)
+            ),
+            cfg: api_cfg.clone(),
+            parser_id: 12,
+            is_primary_web: true,
+        });
+    }
+
+    jobs.extend([
         SearchJob {
             prio: 0,
             url: format!("https://html.duckduckgo.com/html/?q={encoded}"),
@@ -146,9 +251,18 @@ pub fn live_keyword_search_cancellable(
             url: format!(
                 "https://api.duckduckgo.com/?q={encoded}&format=json&no_html=1&skip_disambig=1"
             ),
-            cfg: web_cfg,
+            cfg: api_cfg.clone(),
             parser_id: 4,
             is_primary_web: false,
+        },
+        SearchJob {
+            prio: 4,
+            url: format!(
+                "https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en"
+            ),
+            cfg: api_cfg.clone(),
+            parser_id: 13,
+            is_primary_web: is_news,
         },
         SearchJob {
             prio: 5,
@@ -188,7 +302,24 @@ pub fn live_keyword_search_cancellable(
             parser_id: 8,
             is_primary_web: false,
         },
-    ];
+        // Keyless public autocomplete endpoints (Google Suggest & DuckDuckGo AC) for related queries.
+        SearchJob {
+            prio: 6,
+            url: format!(
+                "https://suggestqueries.google.com/complete/search?client=firefox&q={encoded}"
+            ),
+            cfg: api_cfg.clone(),
+            parser_id: 14,
+            is_primary_web: false,
+        },
+        SearchJob {
+            prio: 6,
+            url: format!("https://duckduckgo.com/ac/?q={encoded}&type=list"),
+            cfg: api_cfg.clone(),
+            parser_id: 14,
+            is_primary_web: false,
+        },
+    ]);
 
     if is_tech {
         jobs.push(SearchJob {
@@ -212,47 +343,57 @@ pub fn live_keyword_search_cancellable(
     }
 
     // Pop highest-priority jobs first from the shared queue using a bounded worker pool.
+    jobs.sort_by_key(|j| j.prio);
     jobs.reverse();
     let total_jobs = jobs.len();
     let worker_count = total_jobs.min(LIVE_WORKER_THREADS);
     let queue = Arc::new(Mutex::new(jobs));
     let done_flag = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel::<(u8, bool, Vec<LiveSearchResult>)>();
+    let (tx, rx) = mpsc::channel::<(u8, bool, Vec<LiveSearchResult>, Vec<String>)>();
 
     for _ in 0..worker_count {
         let q = Arc::clone(&queue);
         let tx = tx.clone();
         let done = Arc::clone(&done_flag);
-        thread::spawn(move || loop {
-            if done.load(Ordering::Acquire) {
-                break;
-            }
-            let next_job = q.lock().ok().and_then(|mut g| g.pop());
-            let Some(job) = next_job else { break };
-            if done.load(Ordering::Acquire) {
-                break;
-            }
-            let parsed = match fetch_url(&job.url, &job.cfg) {
-                Ok(resp) if resp.status == 200 => {
-                    let body = resp.text_lossy();
-                    match job.parser_id {
-                        0 => parse_ddg_html(&body),
-                        1 => parse_bing_html(&body),
-                        2 => parse_ddg_lite(&body),
-                        3 => parse_mojeek_html(&body),
-                        4 => parse_ddg_instant_json(&body),
-                        5 => parse_wiki_query_json(&body),
-                        6 => parse_wiki_opensearch_json(&body),
-                        7 => parse_wikidata_search_json(&body),
-                        8 => parse_hn_algolia_json(&body),
-                        9 => parse_github_repos_json(&body),
-                        _ => parse_mdn_search_json(&body),
-                    }
+        thread::spawn(move || {
+            loop {
+                if done.load(Ordering::Acquire) {
+                    break;
                 }
-                _ => Vec::new(),
-            };
-            if tx.send((job.prio, job.is_primary_web, parsed)).is_err() {
-                break;
+                let next_job = q.lock().ok().and_then(|mut g| g.pop());
+                let Some(job) = next_job else { break };
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
+                let (parsed, sugs) = match fetch_url(&job.url, &job.cfg) {
+                    Ok(resp) if resp.status == 200 => {
+                        let body = resp.text_lossy();
+                        match job.parser_id {
+                            0 => (parse_ddg_html(&body), Vec::new()),
+                            1 => (parse_bing_html(&body), Vec::new()),
+                            2 => (parse_ddg_lite(&body), Vec::new()),
+                            3 => (parse_mojeek_html(&body), Vec::new()),
+                            4 => (parse_ddg_instant_json(&body), Vec::new()),
+                            5 => (parse_wiki_query_json(&body), Vec::new()),
+                            6 => (parse_wiki_opensearch_json(&body), Vec::new()),
+                            7 => (parse_wikidata_search_json(&body), Vec::new()),
+                            8 => (parse_hn_algolia_json(&body), Vec::new()),
+                            9 => (parse_github_repos_json(&body), Vec::new()),
+                            10 => (parse_mdn_search_json(&body), Vec::new()),
+                            11 => (parse_brave_web_json(&body), Vec::new()),
+                            12 => (parse_google_cse_json(&body), Vec::new()),
+                            13 => (parse_google_news_rss(&body), Vec::new()),
+                            _ => (Vec::new(), parse_opensearch_suggest_json(&body)),
+                        }
+                    }
+                    _ => (Vec::new(), Vec::new()),
+                };
+                if tx
+                    .send((job.prio, job.is_primary_web, parsed, sugs))
+                    .is_err()
+                {
+                    break;
+                }
             }
         });
     }
@@ -261,13 +402,16 @@ pub fn live_keyword_search_cancellable(
     let deadline = Instant::now() + LIVE_TOTAL_DEADLINE;
     let mut grace_deadline: Option<Instant> = None;
     let mut buckets: Vec<Vec<LiveSearchResult>> = Vec::with_capacity(total_jobs);
+    let mut suggestions: Vec<String> = Vec::new();
+    let mut seen_sugs: HashSet<String> = HashSet::new();
+    seen_sugs.insert(trimmed.to_ascii_lowercase());
     let mut received = 0usize;
     let mut total_relevant = 0usize;
 
     while received < total_jobs {
         if cancel.load(Ordering::Acquire) {
             done_flag.store(true, Ordering::Release);
-            return Vec::new();
+            return LiveSearchBundle::default();
         }
         let now = Instant::now();
         let active_deadline = grace_deadline.map_or(deadline, |g| g.min(deadline));
@@ -276,19 +420,32 @@ pub fn live_keyword_search_cancellable(
         }
         let wait = active_deadline
             .saturating_duration_since(now)
-            .min(Duration::from_millis(120));
+            .min(Duration::from_millis(100));
         match rx.recv_timeout(wait) {
-            Ok((_prio, is_primary_web, items)) => {
-                let relevant_in_batch = items
-                    .iter()
-                    .filter(|it| count_core_hits(it, &core_terms) > 0)
-                    .count();
-                total_relevant += relevant_in_batch;
-                buckets.push(items);
-                if grace_deadline.is_none()
-                    && ((is_primary_web && relevant_in_batch >= 3) || total_relevant >= 8)
-                {
-                    grace_deadline = Some(Instant::now() + LIVE_GRACE_WINDOW);
+            Ok((_prio, is_primary_web, items, sugs)) => {
+                for s in sugs {
+                    let clean = s.trim();
+                    let low = clean.to_ascii_lowercase();
+                    if !clean.is_empty()
+                        && clean.len() <= 80
+                        && seen_sugs.insert(low)
+                        && suggestions.len() < 8
+                    {
+                        suggestions.push(clean.to_string());
+                    }
+                }
+                if !items.is_empty() {
+                    let relevant_in_batch = items
+                        .iter()
+                        .filter(|it| count_core_hits(it, &core_terms) > 0)
+                        .count();
+                    total_relevant += relevant_in_batch;
+                    buckets.push(items);
+                    if grace_deadline.is_none()
+                        && ((is_primary_web && relevant_in_batch >= 3) || total_relevant >= 8)
+                    {
+                        grace_deadline = Some(Instant::now() + LIVE_GRACE_WINDOW);
+                    }
                 }
                 received += 1;
             }
@@ -298,8 +455,12 @@ pub fn live_keyword_search_cancellable(
     }
     done_flag.store(true, Ordering::Release);
 
-    let ranked = rank_and_merge_results(trimmed, buckets, limit, is_tech, is_web_dev);
-    if !ranked.is_empty()
+    let results = rank_and_merge_results(trimmed, buckets, limit, is_tech, is_web_dev);
+    let bundle = LiveSearchBundle {
+        results,
+        suggestions,
+    };
+    if !bundle.results.is_empty()
         && let Ok(mut guard) = provider_cache().lock()
     {
         if guard.len() >= PROVIDER_CACHE_MAX_ENTRIES {
@@ -309,9 +470,9 @@ pub fn live_keyword_search_cancellable(
                 guard.clear();
             }
         }
-        guard.insert(cache_key, (Instant::now(), ranked.clone()));
+        guard.insert(cache_key, (Instant::now(), bundle.clone()));
     }
-    ranked
+    bundle
 }
 
 fn fetch_url(raw: &str, cfg: &HttpConfig) -> Result<crate::http_client::HttpResponse, String> {
@@ -343,7 +504,7 @@ pub fn rank_and_merge_results(
         host: String,
         sources: HashSet<&'static str>,
         best_provider_score: f64,
-        best_pos_bonus: f64,
+        rrf_score: f64,
     }
 
     let mut by_url: HashMap<String, Merged> = HashMap::new();
@@ -361,10 +522,12 @@ pub fn rank_and_merge_results(
             let host = parsed.host.to_ascii_lowercase();
             let snippet = item.snippet.trim();
             let prov_prior = provider_prior(item.source, is_tech, is_web_dev);
-            let pos_bonus = 0.22 / (1.0 + pos as f64 * 0.28);
+            let rrf_contrib = (prov_prior * 22.0) / (RRF_K + pos as f64 + 1.0);
 
             if let Some(existing) = by_url.get_mut(&canon) {
-                existing.sources.insert(item.source);
+                if existing.sources.insert(item.source) {
+                    existing.rrf_score += rrf_contrib;
+                }
                 if snippet.len() > existing.result.snippet.len() {
                     existing.result.snippet = snippet.to_string();
                 }
@@ -374,9 +537,6 @@ pub fn rank_and_merge_results(
                 if prov_prior > existing.best_provider_score {
                     existing.best_provider_score = prov_prior;
                     existing.result.source = item.source;
-                }
-                if pos_bonus > existing.best_pos_bonus {
-                    existing.best_pos_bonus = pos_bonus;
                 }
             } else {
                 let mut sources = HashSet::new();
@@ -393,7 +553,7 @@ pub fn rank_and_merge_results(
                         host,
                         sources,
                         best_provider_score: prov_prior,
-                        best_pos_bonus: pos_bonus,
+                        rrf_score: rrf_contrib,
                     },
                 );
             }
@@ -419,19 +579,19 @@ pub fn rank_and_merge_results(
         let url_cov = url_hits as f64 / n_core;
         let any_cov = any_hits as f64 / n_core;
 
-        let mut score = entry.best_provider_score + entry.best_pos_bonus;
+        let mut score = entry.best_provider_score * 0.6 + entry.rrf_score * 2.2;
         score += 1.20 * title_cov + 0.55 * snip_cov + 0.35 * url_cov + 0.90 * any_cov;
 
         if phrase.len() >= 4 {
             if title_low.contains(&phrase) || title_low.contains(&query_low) {
-                score += 0.60;
+                score += 0.62;
             } else if snip_low.contains(&phrase) || snip_low.contains(&query_low) {
-                score += 0.28;
+                score += 0.30;
             }
         }
-        // Consensus bonus when multiple independent providers agree on the same URL.
+        // Consensus bonus when multiple independent engines (e.g. DDG + Google + Brave + Bing) agree.
         if entry.sources.len() > 1 {
-            score += 0.28 * (entry.sources.len() - 1) as f64;
+            score += 0.34 * (entry.sources.len() - 1) as f64;
         }
         // Prefer richer snippets over bare links.
         let slen = entry.result.snippet.len();
@@ -476,7 +636,9 @@ pub fn rank_and_merge_results(
     out
 }
 
-fn normalize_result_url(canon: String) -> String {
+/// Strip tracking query params (`utm_*`, `fbclid`, `gclid`, `msclkid`, `srsltid`, etc.)
+/// so identical URLs from DuckDuckGo, Google, Brave, and Bing merge into consensus hits.
+pub fn normalize_result_url(canon: String) -> String {
     let mut out = if let Some(rest) = canon.strip_prefix("https://m.wikipedia.org/") {
         format!("https://en.wikipedia.org/{rest}")
     } else if let Some(rest) = canon.strip_prefix("http://m.wikipedia.org/") {
@@ -484,7 +646,35 @@ fn normalize_result_url(canon: String) -> String {
     } else {
         canon
     };
-    if out.ends_with('/') {
+    if let Some((base, q)) = out.split_once('?') {
+        let mut clean_base = base.to_string();
+        if clean_base.ends_with('/') && clean_base.bytes().filter(|&b| b == b'/').count() > 3 {
+            clean_base.pop();
+        }
+        let kept: Vec<&str> = q
+            .split('&')
+            .filter(|kv| {
+                let k = kv.split('=').next().unwrap_or("").to_ascii_lowercase();
+                !k.starts_with("utm_")
+                    && !matches!(
+                        k.as_str(),
+                        "fbclid"
+                            | "gclid"
+                            | "msclkid"
+                            | "mc_cid"
+                            | "mc_eid"
+                            | "srsltid"
+                            | "ref_src"
+                            | "si"
+                    )
+            })
+            .collect();
+        out = if kept.is_empty() {
+            clean_base
+        } else {
+            format!("{clean_base}?{}", kept.join("&"))
+        };
+    } else if out.ends_with('/') {
         let slash_count = out.bytes().filter(|&b| b == b'/').count();
         if slash_count > 3 {
             out.pop();
@@ -495,11 +685,14 @@ fn normalize_result_url(canon: String) -> String {
 
 fn provider_prior(source: &'static str, is_tech: bool, is_web_dev: bool) -> f64 {
     match source {
+        "google" => 0.56,
+        "brave" => 0.54,
         "ddg" => 0.48,
-        "bing" => 0.42,
+        "bing" => 0.44,
         "ddg-lite" => 0.42,
         "mojeek" => 0.40,
-        "ddg-instant" => 0.44,
+        "google-news" => 0.42,
+        "ddg-instant" => 0.46,
         "wikipedia" => 0.36,
         "mdn" => {
             if is_web_dev {
@@ -549,11 +742,7 @@ fn extract_core_terms(query: &str) -> Vec<String> {
             core.push(tok);
         }
     }
-    if core.is_empty() {
-        all
-    } else {
-        core
-    }
+    if core.is_empty() { all } else { core }
 }
 
 fn term_matches(haystack: &str, term: &str) -> bool {
@@ -577,7 +766,12 @@ fn term_matches(haystack: &str, term: &str) -> bool {
     false
 }
 
-fn coverage_counts(title: &str, snip: &str, url: &str, core: &[String]) -> (usize, usize, usize, usize) {
+fn coverage_counts(
+    title: &str,
+    snip: &str,
+    url: &str,
+    core: &[String],
+) -> (usize, usize, usize, usize) {
     let (mut t, mut s, mut u, mut any) = (0usize, 0usize, 0usize, 0usize);
     for term in core {
         let tm = term_matches(title, term);
@@ -611,20 +805,108 @@ fn count_core_hits(item: &LiveSearchResult, core: &[String]) -> usize {
 
 fn looks_like_web_dev_query(terms: &[String]) -> bool {
     const WEB: &[&str] = &[
-        "html", "css", "js", "javascript", "typescript", "dom", "flexbox", "flex", "grid", "svg",
-        "canvas", "webgl", "fetch", "cors", "http", "https", "aria", "browser", "webview",
-        "mdn", "promise", "async", "cookie", "cookies", "indexeddb", "websocket", "webrtc",
+        "html",
+        "css",
+        "js",
+        "javascript",
+        "typescript",
+        "dom",
+        "flexbox",
+        "flex",
+        "grid",
+        "svg",
+        "canvas",
+        "webgl",
+        "fetch",
+        "cors",
+        "http",
+        "https",
+        "aria",
+        "browser",
+        "webview",
+        "mdn",
+        "promise",
+        "async",
+        "cookie",
+        "cookies",
+        "indexeddb",
+        "websocket",
+        "webrtc",
     ];
     terms.iter().any(|t| WEB.contains(&t.as_str()))
 }
 
+fn looks_like_news_query(terms: &[String]) -> bool {
+    const NEWS: &[&str] = &[
+        "news",
+        "latest",
+        "today",
+        "update",
+        "updates",
+        "release",
+        "released",
+        "breaking",
+        "announcement",
+        "2025",
+        "2026",
+        "2027",
+        "score",
+        "scores",
+        "election",
+        "weather",
+    ];
+    terms.iter().any(|t| NEWS.contains(&t.as_str()))
+}
+
 fn looks_like_tech_query(terms: &[String]) -> bool {
     const TECH: &[&str] = &[
-        "rust", "python", "java", "kotlin", "swift", "golang", "go", "c++", "cpp", "csharp",
-        "node", "react", "vue", "svelte", "angular", "linux", "android", "ios", "docker",
-        "kubernetes", "git", "github", "api", "sql", "postgres", "sqlite", "redis", "json",
-        "regex", "compiler", "algorithm", "programming", "code", "framework", "library", "sdk",
-        "cli", "app", "software", "open", "kernel", "cpu", "gpu", "ai", "llm", "neural", "wasm",
+        "rust",
+        "python",
+        "java",
+        "kotlin",
+        "swift",
+        "golang",
+        "go",
+        "c++",
+        "cpp",
+        "csharp",
+        "node",
+        "react",
+        "vue",
+        "svelte",
+        "angular",
+        "linux",
+        "android",
+        "ios",
+        "docker",
+        "kubernetes",
+        "git",
+        "github",
+        "api",
+        "sql",
+        "postgres",
+        "sqlite",
+        "redis",
+        "json",
+        "regex",
+        "compiler",
+        "algorithm",
+        "programming",
+        "code",
+        "framework",
+        "library",
+        "sdk",
+        "cli",
+        "app",
+        "software",
+        "open",
+        "kernel",
+        "cpu",
+        "gpu",
+        "ai",
+        "llm",
+        "neural",
+        "wasm",
     ];
     terms.iter().any(|t| TECH.contains(&t.as_str()))
 }
@@ -841,9 +1123,21 @@ pub fn parse_ddg_instant_json(raw: &str) -> Vec<LiveSearchResult> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    let abs_text = json.get("AbstractText").and_then(Json::as_str).unwrap_or("").trim();
-    let abs_url = json.get("AbstractURL").and_then(Json::as_str).unwrap_or("").trim();
-    let heading = json.get("Heading").and_then(Json::as_str).unwrap_or("").trim();
+    let abs_text = json
+        .get("AbstractText")
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .trim();
+    let abs_url = json
+        .get("AbstractURL")
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .trim();
+    let heading = json
+        .get("Heading")
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .trim();
     if !abs_text.is_empty() && !abs_url.is_empty() {
         out.push(LiveSearchResult {
             url: abs_url.to_string(),
@@ -853,6 +1147,45 @@ pub fn parse_ddg_instant_json(raw: &str) -> Vec<LiveSearchResult> {
                 heading.to_string()
             },
             snippet: abs_text.to_string(),
+            source: "ddg-instant",
+        });
+    }
+    let def_text = json
+        .get("Definition")
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .trim();
+    let def_url = json
+        .get("DefinitionURL")
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .trim();
+    if !def_text.is_empty() && !def_url.is_empty() && out.is_empty() {
+        out.push(LiveSearchResult {
+            url: def_url.to_string(),
+            title: if heading.is_empty() {
+                "Definition".to_string()
+            } else {
+                format!("{heading} — Definition")
+            },
+            snippet: def_text.to_string(),
+            source: "ddg-instant",
+        });
+    }
+    let ans = json
+        .get("Answer")
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .trim();
+    if !ans.is_empty() && !abs_url.is_empty() {
+        out.push(LiveSearchResult {
+            url: abs_url.to_string(),
+            title: if heading.is_empty() {
+                "Instant Answer".to_string()
+            } else {
+                heading.to_string()
+            },
+            snippet: clean_html_text(ans),
             source: "ddg-instant",
         });
     }
@@ -869,6 +1202,21 @@ pub fn parse_ddg_instant_json(raw: &str) -> Vec<LiveSearchResult> {
                     snippet: t.trim().to_string(),
                     source: "ddg-instant",
                 });
+            } else if let Some(nested) = topic.get("Topics").and_then(Json::as_array) {
+                for sub in nested {
+                    if let (Some(u), Some(t)) = (
+                        sub.get("FirstURL").and_then(Json::as_str),
+                        sub.get("Text").and_then(Json::as_str),
+                    ) {
+                        let title = t.split(" - ").next().unwrap_or(t).trim().to_string();
+                        out.push(LiveSearchResult {
+                            url: u.to_string(),
+                            title,
+                            snippet: t.trim().to_string(),
+                            source: "ddg-instant",
+                        });
+                    }
+                }
             }
         }
     }
@@ -894,7 +1242,10 @@ pub fn parse_wiki_query_json(raw: &str) -> Vec<LiveSearchResult> {
             let raw_snip = item.get("snippet").and_then(Json::as_str).unwrap_or("");
             let slug = title.replace(' ', "_");
             Some(LiveSearchResult {
-                url: format!("https://en.wikipedia.org/wiki/{}", percent_encode_component(&slug)),
+                url: format!(
+                    "https://en.wikipedia.org/wiki/{}",
+                    percent_encode_component(&slug)
+                ),
                 title: title.to_string(),
                 snippet: clean_html_text(raw_snip),
                 source: "wikipedia",
@@ -920,8 +1271,12 @@ pub fn parse_wiki_opensearch_json(raw: &str) -> Vec<LiveSearchResult> {
     };
     let mut out = Vec::new();
     for i in 0..titles.len().min(urls.len()) {
-        let Some(title) = titles[i].as_str() else { continue };
-        let Some(url) = urls[i].as_str() else { continue };
+        let Some(title) = titles[i].as_str() else {
+            continue;
+        };
+        let Some(url) = urls[i].as_str() else {
+            continue;
+        };
         let desc = descs.get(i).and_then(Json::as_str).unwrap_or("").trim();
         out.push(LiveSearchResult {
             url: url.to_string(),
@@ -948,8 +1303,16 @@ pub fn parse_wikidata_search_json(raw: &str) -> Vec<LiveSearchResult> {
     items
         .iter()
         .filter_map(|item| {
-            let desc = item.get("description").and_then(Json::as_str).unwrap_or("").trim();
-            if desc.is_empty() || desc.to_ascii_lowercase().contains("wikimedia disambiguation") {
+            let desc = item
+                .get("description")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .trim();
+            if desc.is_empty()
+                || desc
+                    .to_ascii_lowercase()
+                    .contains("wikimedia disambiguation")
+            {
                 return None;
             }
             let label = item
@@ -1084,6 +1447,151 @@ pub fn parse_mdn_search_json(raw: &str) -> Vec<LiveSearchResult> {
         .collect()
 }
 
+/// Parse Brave Search API `/res/v1/web/search` JSON (`web.results`).
+pub fn parse_brave_web_json(raw: &str) -> Vec<LiveSearchResult> {
+    let Ok(json) = Json::parse(raw) else {
+        return Vec::new();
+    };
+    let Some(items) = json
+        .get("web")
+        .and_then(|w| w.get("results"))
+        .and_then(Json::as_array)
+    else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let title = item.get("title").and_then(Json::as_str)?.trim();
+            let url = item.get("url").and_then(Json::as_str)?.trim();
+            if title.is_empty() || (!url.starts_with("https://") && !url.starts_with("http://")) {
+                return None;
+            }
+            let desc = item
+                .get("description")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .trim();
+            let age = item.get("age").and_then(Json::as_str).unwrap_or("").trim();
+            let clean_desc = clean_html_text(desc);
+            let snippet = if !age.is_empty() && !clean_desc.is_empty() {
+                format!("[{age}] {clean_desc}")
+            } else {
+                clean_desc
+            };
+            Some(LiveSearchResult {
+                url: url.to_string(),
+                title: clean_html_text(title),
+                snippet,
+                source: "brave",
+            })
+        })
+        .collect()
+}
+
+/// Parse official Google Programmable Search JSON API (`items`).
+pub fn parse_google_cse_json(raw: &str) -> Vec<LiveSearchResult> {
+    let Ok(json) = Json::parse(raw) else {
+        return Vec::new();
+    };
+    let Some(items) = json.get("items").and_then(Json::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let title = item.get("title").and_then(Json::as_str)?.trim();
+            let url = item.get("link").and_then(Json::as_str)?.trim();
+            if title.is_empty() || (!url.starts_with("https://") && !url.starts_with("http://")) {
+                return None;
+            }
+            let snippet = item
+                .get("snippet")
+                .and_then(Json::as_str)
+                .map(clean_html_text)
+                .unwrap_or_default();
+            Some(LiveSearchResult {
+                url: url.to_string(),
+                title: clean_html_text(title),
+                snippet,
+                source: "google",
+            })
+        })
+        .collect()
+}
+
+/// Parse official Google News RSS XML (`<item><title>...<link>...<description>...`).
+pub fn parse_google_news_rss(xml: &str) -> Vec<LiveSearchResult> {
+    let mut out = Vec::new();
+    let mut parts = xml.split("<item>");
+    let _ = parts.next();
+    for part in parts.take(8) {
+        let block_end = part.find("</item>").unwrap_or(part.len());
+        let item = &part[..block_end];
+        let Some(title) = extract_xml_tag(item, "title") else {
+            continue;
+        };
+        let Some(link) = extract_xml_tag(item, "link") else {
+            continue;
+        };
+        if !link.starts_with("https://") && !link.starts_with("http://") {
+            continue;
+        }
+        let desc = extract_xml_tag(item, "description").unwrap_or_default();
+        let pub_date = extract_xml_tag(item, "pubDate").unwrap_or_default();
+        let clean_title = clean_html_text(&title);
+        let clean_desc = clean_html_text(&desc);
+        let snippet = if !pub_date.is_empty() && !clean_desc.is_empty() {
+            format!("[{}] {clean_desc}", clean_html_text(&pub_date))
+        } else if !clean_desc.is_empty() {
+            clean_desc
+        } else {
+            clean_title.clone()
+        };
+        if !clean_title.is_empty() {
+            out.push(LiveSearchResult {
+                url: decode_entities(link.trim()),
+                title: clean_title,
+                snippet,
+                source: "google-news",
+            });
+        }
+    }
+    out
+}
+
+/// Parse OpenSearch suggestion JSON arrays returned by Google Suggest and DuckDuckGo Autocomplete.
+pub fn parse_opensearch_suggest_json(raw: &str) -> Vec<String> {
+    let Ok(json) = Json::parse(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = json.as_array() else {
+        return Vec::new();
+    };
+    let Some(sugs) = arr.get(1).and_then(Json::as_array) else {
+        return Vec::new();
+    };
+    sugs.iter()
+        .filter_map(Json::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(6)
+        .collect()
+}
+
+fn extract_xml_tag(block: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = block.find(&open)? + open.len();
+    let end = block[start..].find(&close)? + start;
+    let raw = block[start..end].trim();
+    let stripped = raw
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+        .unwrap_or(raw);
+    Some(decode_entities(stripped.trim()))
+}
+
 fn unwrap_ddg_redirect(raw_href: &str) -> Option<String> {
     let href = decode_entities(raw_href.trim());
     if href.starts_with("http://") || href.starts_with("https://") {
@@ -1213,7 +1721,9 @@ fn percent_encode_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     for b in input.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
             b' ' => out.push('+'),
             _ => out.push_str(&format!("%{b:02X}")),
         }
@@ -1277,7 +1787,10 @@ mod tests {
         let mdn = r#"{"documents":[{"title":"Flexbox","mdn_url":"/en-US/docs/CSS/Flexbox","summary":"Layout method."}]}"#;
         let mdn_res = parse_mdn_search_json(mdn);
         assert_eq!(mdn_res.len(), 1);
-        assert_eq!(mdn_res[0].url, "https://developer.mozilla.org/en-US/docs/CSS/Flexbox");
+        assert_eq!(
+            mdn_res[0].url,
+            "https://developer.mozilla.org/en-US/docs/CSS/Flexbox"
+        );
 
         let wd = r#"{"search":[{"label":"Rust","description":"memory-safe programming language","url":"//www.wikidata.org/wiki/Q575650"},{"label":"Foo","description":"Wikimedia disambiguation page","url":"//www.wikidata.org/wiki/Q1"}]}"#;
         let wd_res = parse_wikidata_search_json(wd);
@@ -1323,5 +1836,77 @@ mod tests {
         assert_eq!(ranked.len(), 2, "off-topic 'Gemeente Best' must be dropped");
         assert_eq!(ranked[0].url, "https://cook.example/pasta");
         assert!(ranked[0].snippet.contains("basil"));
+    }
+
+    #[test]
+    fn parses_brave_google_news_rss_and_suggestions() {
+        let brave = r#"{"web":{"results":[{"title":"Rust Book","url":"https://doc.rust-lang.org/book/","description":"Official Rust guide.","age":"2 days ago"}]}}"#;
+        let br = parse_brave_web_json(brave);
+        assert_eq!(br.len(), 1);
+        assert_eq!(br[0].source, "brave");
+        assert!(br[0].snippet.contains("[2 days ago]"));
+
+        let gcse = r#"{"items":[{"title":"Rust Lang","link":"https://www.rust-lang.org/","snippet":"Empowering everyone."}]}"#;
+        let g = parse_google_cse_json(gcse);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].source, "google");
+
+        let rss = r#"<rss><channel><item><title>Rust 1.102 Beta</title><link>https://blog.rust-lang.org/beta</link><description><![CDATA[New beta release notes]]></description><pubDate>Thu, 31 Dec 2026</pubDate></item></channel></rss>"#;
+        let n = parse_google_news_rss(rss);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].source, "google-news");
+        assert!(n[0].snippet.contains("New beta release notes"));
+
+        let sug = r#"["rust",["rust programming","rust cargo","rust android"]]"#;
+        let s = parse_opensearch_suggest_json(sug);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[0], "rust programming");
+
+        assert_eq!(
+            normalize_result_url(
+                "https://example.org/post/?utm_source=ddg&gclid=123&page=2".into()
+            ),
+            "https://example.org/post?page=2"
+        );
+    }
+
+    #[test]
+    fn rrf_fuses_ddg_brave_google_and_bing_consensus() {
+        let ranked = rank_and_merge_results(
+            "rust android browser",
+            vec![
+                vec![LiveSearchResult {
+                    url: "https://example.org/rust-browser?utm_source=ddg".into(),
+                    title: "Rust Android Browser".into(),
+                    snippet: "Building a pure Rust Android browser.".into(),
+                    source: "ddg",
+                }],
+                vec![LiveSearchResult {
+                    url: "https://example.org/rust-browser?gclid=xyz".into(),
+                    title: "Rust Android Browser".into(),
+                    snippet: "Building a pure Rust Android browser with fast rendering.".into(),
+                    source: "google",
+                }],
+                vec![LiveSearchResult {
+                    url: "https://example.org/rust-browser".into(),
+                    title: "Rust Android Browser".into(),
+                    snippet: "Pure Rust Android browser guide.".into(),
+                    source: "brave",
+                }],
+                vec![LiveSearchResult {
+                    url: "https://other.example/android".into(),
+                    title: "Android Browser Notes".into(),
+                    snippet: "General Android browser notes.".into(),
+                    source: "bing",
+                }],
+            ],
+            5,
+            true,
+            true,
+        );
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].url, "https://example.org/rust-browser");
+        assert_eq!(ranked[0].source, "google");
+        assert!(ranked[0].snippet.contains("fast rendering"));
     }
 }

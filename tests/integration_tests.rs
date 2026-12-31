@@ -112,7 +112,9 @@ fn search_genuinely_improves_with_user_clicks_and_dwell() {
     for _ in 0..5 {
         let q = engine.search("rust ranking", 5, true);
         if let Some(ltr_doc) = q.hits.iter().find(|h| h.url.contains("online-ltr")) {
-            engine.record_click(q.query_id, ltr_doc.doc_id, 40.0).unwrap();
+            engine
+                .record_click(q.query_id, ltr_doc.doc_id, 40.0)
+                .unwrap();
         }
     }
     let crawler_resp = engine.search("rust crawler", 5, true);
@@ -131,10 +133,8 @@ fn persistence_round_trip_preserves_index_and_learned_state() {
     let first_id = resp.hits[0].doc_id;
     engine.record_click(resp.query_id, first_id, 30.0).unwrap();
 
-    let state_path = std::env::temp_dir().join(format!(
-        "cairn_roundtrip_{}.state",
-        std::process::id()
-    ));
+    let state_path =
+        std::env::temp_dir().join(format!("cairn_roundtrip_{}.state", std::process::id()));
     engine.state_path = Some(state_path.clone());
     engine.save().expect("save should succeed");
 
@@ -196,9 +196,7 @@ fn http_json_api_search_click_and_stats_roundtrip() {
     let doc_id = hits[0].get("doc_id").unwrap().as_u64().unwrap();
 
     // POST /api/feedback/click
-    let click_payload = format!(
-        r#"{{"query_id":{query_id},"doc_id":{doc_id},"dwell_secs":28.5}}"#
-    );
+    let click_payload = format!(r#"{{"query_id":{query_id},"doc_id":{doc_id},"dwell_secs":28.5}}"#);
     let click_req = format!(
         "POST /api/feedback/click HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{click_payload}",
         click_payload.len()
@@ -214,7 +212,14 @@ fn http_json_api_search_click_and_stats_roundtrip() {
     );
     let stats_json = Json::parse(&stats_body).expect("valid stats JSON");
     assert_eq!(stats_json.get("total_clicks").unwrap().as_u64(), Some(1));
-    assert!(stats_json.get("mean_reciprocal_rank").unwrap().as_f64().unwrap() > 0.0);
+    assert!(
+        stats_json
+            .get("mean_reciprocal_rank")
+            .unwrap()
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
 
     // Duplicate click on same (query_id, doc_id) is deduplicated.
     let dup_body = send_raw_http(port, &click_req);
@@ -286,7 +291,14 @@ fn api_rejects_invalid_dwell_max_pages_wrong_methods_and_decodes_chunked_post() 
     );
     let (chunk_code, _, chunk_body) = send_raw_http_full(port, &chunked_req);
     assert_eq!(chunk_code, 200);
-    assert_eq!(Json::parse(&chunk_body).unwrap().get("ok").unwrap().as_bool(), Some(true));
+    assert_eq!(
+        Json::parse(&chunk_body)
+            .unwrap()
+            .get("ok")
+            .unwrap()
+            .as_bool(),
+        Some(true)
+    );
 
     shutdown.store(true, Ordering::Relaxed);
     let _ = handle.join();
@@ -351,9 +363,15 @@ fn redirect_loop_terminates_cleanly() {
                 let mut buf = [0u8; 1024];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let target = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/a");
+                let target = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/a");
                 let loc = if target == "/a" { "/b" } else { "/a" };
-                let resp = format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
                 let _ = stream.write_all(resp.as_bytes());
             } else {
                 thread::sleep(Duration::from_millis(5));
@@ -362,8 +380,9 @@ fn redirect_loop_terminates_cleanly() {
     });
 
     let url = cairn_search::url::ParsedUrl::parse(&format!("http://127.0.0.1:{port}/a")).unwrap();
-    let err = cairn_search::http_client::fetch(&url, &cairn_search::http_client::HttpConfig::default())
-        .expect_err("redirect loop should fail");
+    let err =
+        cairn_search::http_client::fetch(&url, &cairn_search::http_client::HttpConfig::default())
+            .expect_err("redirect loop should fail");
     assert!(err.contains("redirect loop"), "unexpected error: {err}");
 
     stop.store(true, Ordering::Relaxed);
@@ -405,12 +424,16 @@ fn sitemap_discovery_and_conditional_get_304_skip_unchanged_pages() {
         "expected conditional-GET 304 skips on recrawl, got {}",
         second.not_modified_skipped
     );
-    assert_eq!(second.pages_indexed, 0, "no unchanged pages should be re-indexed");
+    assert_eq!(
+        second.pages_indexed, 0,
+        "no unchanged pages should be re-indexed"
+    );
 }
 
 #[test]
 fn wal_replays_clicks_and_compacts_cleanly() {
-    let state_path = std::env::temp_dir().join(format!("cairn_wal_int_{}.state", std::process::id()));
+    let state_path =
+        std::env::temp_dir().join(format!("cairn_wal_int_{}.state", std::process::id()));
     let _ = std::fs::remove_file(&state_path);
     let _ = cairn_search::wal::clear_wal(&state_path);
 
@@ -456,7 +479,12 @@ fn api_suggest_instant_answers_and_security_headers() {
     assert!(headers.contains("Content-Security-Policy: default-src 'none'"));
     let parsed = Json::parse(&body).unwrap();
     assert_eq!(
-        parsed.get("instant_answer").unwrap().get("result").unwrap().as_str(),
+        parsed
+            .get("instant_answer")
+            .unwrap()
+            .get("result")
+            .unwrap()
+            .as_str(),
         Some("22")
     );
 
@@ -492,7 +520,10 @@ fn ingest_live_results_preserves_existing_anchors() {
         .filter(|d| !d.incoming_anchors.is_empty())
         .map(|d| (d.id, d.incoming_anchors.clone()))
         .collect();
-    assert!(!anchors_before.is_empty(), "crawled demo site should have incoming anchors");
+    assert!(
+        !anchors_before.is_empty(),
+        "crawled demo site should have incoming anchors"
+    );
 
     let live = vec![cairn_search::LiveSearchResult {
         url: "https://example.org/fresh-guide".to_string(),
@@ -504,15 +535,23 @@ fn ingest_live_results_preserves_existing_anchors() {
 
     for (doc_id, expected) in anchors_before {
         let actual = &engine.index.docs[&doc_id].incoming_anchors;
-        assert_eq!(actual, &expected, "doc {doc_id} incoming anchors must be preserved");
+        assert_eq!(
+            actual, &expected,
+            "doc {doc_id} incoming anchors must be preserved"
+        );
     }
     let resp = engine.search("fresh rust guide", 5, true);
-    assert!(resp.hits.iter().any(|h| h.url == "https://example.org/fresh-guide"));
+    assert!(
+        resp.hits
+            .iter()
+            .any(|h| h.url == "https://example.org/fresh-guide")
+    );
 }
 
 #[test]
 fn wal_replays_upsert_doc_and_compacts_cleanly() {
-    let state_path = std::env::temp_dir().join(format!("cairn_upsert_wal_{}.state", std::process::id()));
+    let state_path =
+        std::env::temp_dir().join(format!("cairn_upsert_wal_{}.state", std::process::id()));
     let _ = std::fs::remove_file(&state_path);
     let _ = cairn_search::wal::clear_wal(&state_path);
 
@@ -527,13 +566,18 @@ fn wal_replays_upsert_doc_and_compacts_cleanly() {
         source: "ddg",
     }];
     assert_eq!(engine.ingest_live_results(&live), 1);
-    assert!(engine.wal_bytes() > 0, "ingest_live_results should append UpsertDoc WAL");
+    assert!(
+        engine.wal_bytes() > 0,
+        "ingest_live_results should append UpsertDoc WAL"
+    );
 
     // Reopen without calling save(): the live doc must survive purely via WAL replay.
     let mut reopened = CairnEngine::open(&state_path).expect("reopen with UpsertDoc WAL");
     let resp = reopened.search("durable upsertdoc", 5, true);
     assert!(
-        resp.hits.iter().any(|h| h.url == "https://example.org/wal-upsert-demo"),
+        resp.hits
+            .iter()
+            .any(|h| h.url == "https://example.org/wal-upsert-demo"),
         "UpsertDoc WAL entry must be searchable after reopen"
     );
 
@@ -543,7 +587,12 @@ fn wal_replays_upsert_doc_and_compacts_cleanly() {
 
     let mut post_compact = CairnEngine::open(&state_path).expect("reopen after compaction");
     let resp2 = post_compact.search("durable upsertdoc", 5, true);
-    assert!(resp2.hits.iter().any(|h| h.url == "https://example.org/wal-upsert-demo"));
+    assert!(
+        resp2
+            .hits
+            .iter()
+            .any(|h| h.url == "https://example.org/wal-upsert-demo")
+    );
 
     let _ = std::fs::remove_file(&state_path);
     let _ = cairn_search::wal::clear_wal(&state_path);

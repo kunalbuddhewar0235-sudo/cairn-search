@@ -23,11 +23,11 @@ pub mod url;
 pub mod wal;
 
 pub use crawler::{CrawlConfig, CrawlReport, CrawledPage};
-pub use engine::{tls_backend_name, CairnEngine, SearchHit, SearchResponse, SuggestResponse};
+pub use engine::{CairnEngine, SearchHit, SearchResponse, SuggestResponse, tls_backend_name};
 pub use index::{DocId, Document, ParsedQuery, SearchIndex};
-pub use instant::{compute_instant_answer, InstantAnswer};
+pub use instant::{InstantAnswer, compute_instant_answer};
 pub use json::Json;
-pub use learning::{FeedbackOutcome, LearningEngine, RankFeatures, FEATURE_NAMES};
-pub use live::{live_keyword_search, LiveSearchResult};
-pub use recurrent::{ElasticRecurrentRanker, DEFAULT_LOOPS, MAX_LOOPS, MIN_LOOPS};
-pub use safety::{inspect_url_safety, RateLimiter, UrlSafetyReport};
+pub use learning::{FEATURE_NAMES, FeedbackOutcome, LearningEngine, RankFeatures};
+pub use live::{LiveSearchResult, live_keyword_search};
+pub use recurrent::{DEFAULT_LOOPS, ElasticRecurrentRanker, MAX_LOOPS, MIN_LOOPS};
+pub use safety::{RateLimiter, UrlSafetyReport, inspect_url_safety};

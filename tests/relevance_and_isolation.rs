@@ -7,10 +7,10 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use cairn_search::crawler::CrawledPage;
-use cairn_search::engine::{normalized_query_cache_key, CairnEngine};
+use cairn_search::engine::{CairnEngine, normalized_query_cache_key};
 use cairn_search::index::DocProvenance;
 use cairn_search::learning::{
-    is_genuine_reformulation, is_genuine_spelling_correction, unix_now, RankFeatures, NUM_FEATURES,
+    NUM_FEATURES, RankFeatures, is_genuine_reformulation, is_genuine_spelling_correction, unix_now,
 };
 use cairn_search::live::LiveSearchResult;
 use cairn_search::storage::FORMAT_VERSION;
@@ -60,14 +60,8 @@ fn ndcg_at_k(urls: &[String], rel: &HashSet<&str>, k: usize) -> f64 {
         .map(|(i, _)| 1.0 / ((i + 2) as f64).log2())
         .sum();
     let ideal_hits = rel.len().min(k);
-    let idcg: f64 = (0..ideal_hits)
-        .map(|i| 1.0 / ((i + 2) as f64).log2())
-        .sum();
-    if idcg == 0.0 {
-        0.0
-    } else {
-        dcg / idcg
-    }
+    let idcg: f64 = (0..ideal_hits).map(|i| 1.0 / ((i + 2) as f64).log2()).sum();
+    if idcg == 0.0 { 0.0 } else { dcg / idcg }
 }
 
 #[test]
@@ -100,7 +94,8 @@ fn test_a_cross_topic_live_isolation_no_contamination() {
         LiveSearchResult {
             url: "https://android.example/webview-guide".into(),
             title: "Android Browser Technology Guide".into(),
-            snippet: "Modern Android browser rendering architecture, sandboxing, and algorithms.".into(),
+            snippet: "Modern Android browser rendering architecture, sandboxing, and algorithms."
+                .into(),
             source: "ddg",
         },
         LiveSearchResult {
@@ -176,13 +171,24 @@ fn test_b_unrelated_queries_sharing_one_common_word_do_not_reformulate() {
             &["rust".into(), "web".into(), "crawler".into()]
         ) || is_genuine_reformulation(
             &["rust".into(), "async".into(), "crawler".into()],
-            &["rust".into(), "async".into(), "http".into(), "crawler".into()]
+            &[
+                "rust".into(),
+                "async".into(),
+                "http".into(),
+                "crawler".into()
+            ]
         ),
         "genuine multi-term refinements must still be recognized"
     );
-    assert!(is_genuine_spelling_correction("rust crwaler", "rust crawler"));
+    assert!(is_genuine_spelling_correction(
+        "rust crwaler",
+        "rust crawler"
+    ));
     assert!(!is_genuine_spelling_correction("cat", "dog"));
-    assert!(!is_genuine_spelling_correction("android browser", "machine learning"));
+    assert!(!is_genuine_spelling_correction(
+        "android browser",
+        "machine learning"
+    ));
 
     // Verify genuine reformulation IS recorded when Jaccard passes.
     let _ = learner.record_search(
@@ -335,9 +341,21 @@ fn test_d_f_g_baseline_vs_adapted_learning_and_ir_metrics() {
 fn test_e_rapid_consecutive_queries_keep_distinct_ids_and_cache_keys() {
     let mut eng = CairnEngine::new(None);
     let queries = [
-        ("rust compiler borrow checker", "https://rust.example/borrow", "Rust Borrow Checker"),
-        ("italian espresso extraction", "https://coffee.example/espresso", "Espresso Extraction"),
-        ("orbital mechanics hohmann", "https://space.example/hohmann", "Hohmann Transfer"),
+        (
+            "rust compiler borrow checker",
+            "https://rust.example/borrow",
+            "Rust Borrow Checker",
+        ),
+        (
+            "italian espresso extraction",
+            "https://coffee.example/espresso",
+            "Espresso Extraction",
+        ),
+        (
+            "orbital mechanics hohmann",
+            "https://space.example/hohmann",
+            "Hohmann Transfer",
+        ),
     ];
     let mut qids = Vec::new();
     let mut keys = HashSet::new();

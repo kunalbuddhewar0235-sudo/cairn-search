@@ -62,11 +62,7 @@ pub struct RankFeatures(pub [f64; NUM_FEATURES]);
 
 impl RankFeatures {
     pub fn dot(&self, weights: &[f64; NUM_FEATURES]) -> f64 {
-        self.0
-            .iter()
-            .zip(weights.iter())
-            .map(|(x, w)| x * w)
-            .sum()
+        self.0.iter().zip(weights.iter()).map(|(x, w)| x * w).sum()
     }
 
     pub fn to_named_pairs(&self) -> Vec<(&'static str, f64)> {
@@ -475,11 +471,7 @@ impl LearningEngine {
     /// Record impressions for a served search result list and detect genuine reformulations
     /// using discriminative Jaccard overlap (plus separate strict spelling-correction check).
     /// Zero-stem queries (e.g., `"the and of"`) return `0` and are not logged.
-    pub fn record_search(
-        &mut self,
-        raw_query: &str,
-        displayed: Vec<(DocId, RankFeatures)>,
-    ) -> u64 {
+    pub fn record_search(&mut self, raw_query: &str, displayed: Vec<(DocId, RankFeatures)>) -> u64 {
         let stems = unique_stems(raw_query);
         if stems.is_empty() {
             return 0;
@@ -509,7 +501,10 @@ impl LearningEngine {
                 && (is_genuine_reformulation(&prev.stems, &stems)
                     || is_genuine_spelling_correction(&prev.raw_query, raw_query))
             {
-                let key = (prev.raw_query.trim().to_string(), raw_query.trim().to_string());
+                let key = (
+                    prev.raw_query.trim().to_string(),
+                    raw_query.trim().to_string(),
+                );
                 if self.reformulations.len() < MAX_REFORMULATIONS
                     || self.reformulations.contains_key(&key)
                 {
@@ -811,9 +806,7 @@ impl LearningEngine {
             }
             new_ctr = qd.smoothed_ctr();
 
-            if let Some((_, rated_feat)) =
-                snapshot.displayed.iter().find(|(id, _)| *id == doc_id)
-            {
+            if let Some((_, rated_feat)) = snapshot.displayed.iter().find(|(id, _)| *id == doc_id) {
                 for (other_id, other_feat) in &snapshot.displayed {
                     if *other_id == doc_id {
                         continue;
@@ -1152,7 +1145,8 @@ mod tests {
     #[test]
     fn ignores_zero_hit_typos_and_satisfied_reformulations() {
         let mut learner = LearningEngine::new();
-        let q1 = learner.record_search("rust ranking", vec![(1, RankFeatures([0.0; NUM_FEATURES]))]);
+        let q1 =
+            learner.record_search("rust ranking", vec![(1, RankFeatures([0.0; NUM_FEATURES]))]);
         learner.record_click(q1, 1, 30.0, &[]).unwrap();
         // Zero-hit typo after satisfied search must NOT become a reformulation.
         let _ = learner.record_search("cralwer", vec![]);

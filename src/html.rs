@@ -106,9 +106,7 @@ pub fn extract_html(html: &str, base_url: Option<&ParsedUrl>) -> ExtractedPage {
                     }
                     "link" => {
                         let attrs = parse_attributes(attrs_str);
-                        let rel = attr_value(&attrs, "rel")
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
+                        let rel = attr_value(&attrs, "rel").unwrap_or("").to_ascii_lowercase();
                         if rel.split_whitespace().any(|r| r == "canonical")
                             && let Some(href) = attr_value(&attrs, "href")
                         {
@@ -118,8 +116,7 @@ pub fn extract_html(html: &str, base_url: Option<&ParsedUrl>) -> ExtractedPage {
                                 None => ParsedUrl::parse(&decoded).ok(),
                             };
                             if let Some(canon) = resolved {
-                                let same_origin_ok = base_url
-                                    .is_none_or(|b| b.same_host(&canon));
+                                let same_origin_ok = base_url.is_none_or(|b| b.same_host(&canon));
                                 if same_origin_ok && page.canonical_url.is_none() {
                                     page.canonical_url = Some(canon.canonical());
                                 }
@@ -160,9 +157,7 @@ pub fn extract_html(html: &str, base_url: Option<&ParsedUrl>) -> ExtractedPage {
                         let attrs = parse_attributes(attrs_str);
                         if let Some(href) = attr_value(&attrs, "href") {
                             let decoded_href = decode_entities(href);
-                            let rel = attr_value(&attrs, "rel")
-                                .unwrap_or("")
-                                .to_ascii_lowercase();
+                            let rel = attr_value(&attrs, "rel").unwrap_or("").to_ascii_lowercase();
                             let nofollow = rel.split_whitespace().any(|r| r == "nofollow");
                             let resolved = match effective_base.as_ref() {
                                 Some(base) => base.resolve(&decoded_href).map(|u| u.canonical()),
@@ -269,7 +264,8 @@ pub fn build_snippet(body: &str, description: &str, query: &str, max_chars: usiz
         let end_idx = (char_idx + max_chars).min(chars.len());
         let byte_start = char_to_byte(source, char_idx);
         let byte_end = char_to_byte(source, end_idx);
-        let window = &lower_source[byte_start.min(lower_source.len())..byte_end.min(lower_source.len())];
+        let window =
+            &lower_source[byte_start.min(lower_source.len())..byte_end.min(lower_source.len())];
         let hits = q_stems
             .iter()
             .filter(|stem| window.contains(stem.as_str()))
@@ -344,9 +340,7 @@ fn skip_until_closing_tag(html: &str, start: usize, close_pat_lower: &str) -> us
     let pat = close_pat_lower.as_bytes();
     let mut i = start;
     while i + pat.len() <= bytes.len() {
-        if bytes[i] == b'<'
-            && bytes[i..i + pat.len()].eq_ignore_ascii_case(pat)
-        {
+        if bytes[i] == b'<' && bytes[i..i + pat.len()].eq_ignore_ascii_case(pat) {
             if let Some(end) = find_tag_end(html, i + pat.len()) {
                 return end + 1;
             }

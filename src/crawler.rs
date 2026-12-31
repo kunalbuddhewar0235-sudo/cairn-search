@@ -8,8 +8,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::html::{extract_html, ExtractedLink};
-use crate::http_client::{fetch, fetch_conditional, ConditionalHeaders, HttpConfig};
+use crate::html::{ExtractedLink, extract_html};
+use crate::http_client::{ConditionalHeaders, HttpConfig, fetch, fetch_conditional};
 use crate::robots::RobotsPolicy;
 use crate::sitemap::fetch_sitemap_urls;
 use crate::text::{hamming_distance, simhash64};
@@ -279,106 +279,109 @@ pub fn crawl_with_validators(
         let priorities = Arc::clone(&priorities);
         let vals = Arc::clone(&vals);
 
-        handles.push(thread::spawn(move || loop {
-            let entry = {
+        handles.push(thread::spawn(move || {
+            loop {
+                let entry = {
+                    let (lock, cvar) = &*pair;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if state.fetched_count >= cfg.max_pages {
+                            return;
+                        }
+                        if let Some(next) = state.frontier.pop() {
+                            if state.fetched_count + state.in_flight >= cfg.max_pages {
+                                state.frontier.push(next);
+                                if state.in_flight == 0 {
+                                    return;
+                                }
+                                let wait_res = cvar.wait_timeout(state, Duration::from_millis(50));
+                                state = wait_res.unwrap_or_else(|e| e.into_inner()).0;
+                                continue;
+                            }
+                            state.in_flight += 1;
+                            break next;
+                        }
+                        if state.in_flight == 0 {
+                            return;
+                        }
+                        let wait_res = cvar.wait_timeout(state, Duration::from_millis(50));
+                        state = wait_res.unwrap_or_else(|e| e.into_inner()).0;
+                    }
+                };
+
+                let result = process_url(&entry, &pair, &cfg, &allowed_hosts, &priorities, &vals);
+
                 let (lock, cvar) = &*pair;
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if state.fetched_count >= cfg.max_pages {
-                        return;
-                    }
-                    if let Some(next) = state.frontier.pop() {
-                        if state.fetched_count + state.in_flight >= cfg.max_pages {
-                            state.frontier.push(next);
-                            if state.in_flight == 0 {
-                                return;
-                            }
-                            let wait_res = cvar.wait_timeout(state, Duration::from_millis(50));
-                            state = wait_res.unwrap_or_else(|e| e.into_inner()).0;
-                            continue;
-                        }
-                        state.in_flight += 1;
-                        break next;
-                    }
-                    if state.in_flight == 0 {
-                        return;
-                    }
-                    let wait_res = cvar.wait_timeout(state, Duration::from_millis(50));
-                    state = wait_res.unwrap_or_else(|e| e.into_inner()).0;
-                }
-            };
+                state.in_flight = state.in_flight.saturating_sub(1);
 
-            let result = process_url(&entry, &pair, &cfg, &allowed_hosts, &priorities, &vals);
-
-            let (lock, cvar) = &*pair;
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            state.in_flight = state.in_flight.saturating_sub(1);
-
-            match result {
-                UrlOutcome::Indexed(page) => {
-                    if !state.indexed_urls.insert(page.url.clone()) {
-                        state.duplicates_skipped += 1;
-                    } else {
-                        state.seen.insert(page.url.clone());
-                        if state
-                            .simhashes
-                            .contains_near_dup(page.content_hash, SIMHASH_DUP_THRESHOLD)
-                        {
+                match result {
+                    UrlOutcome::Indexed(page) => {
+                        if !state.indexed_urls.insert(page.url.clone()) {
                             state.duplicates_skipped += 1;
                         } else {
-                            state.simhashes.insert(page.content_hash);
-                            if entry.depth < cfg.max_depth {
-                                for link in &page.links {
-                                    if link.nofollow {
-                                        continue;
-                                    }
-                                    let Ok(target) = ParsedUrl::parse(&link.url) else {
-                                        continue;
-                                    };
-                                    if cfg.same_domain
-                                        && !allowed_hosts
-                                            .contains(target.host.trim_end_matches('.'))
-                                    {
-                                        continue;
-                                    }
-                                    if looks_like_binary(&target.path) {
-                                        continue;
-                                    }
-                                    let canon = target.canonical();
-                                    if state.seen.insert(canon.clone()) {
-                                        let depth_score = 4.0 / (1.0 + (entry.depth + 1) as f64);
-                                        let shallow_bonus =
-                                            1.0 / (1.0 + target.path_depth() as f64 * 0.25);
-                                        let learn_boost =
-                                            priorities.get(&canon).copied().unwrap_or(0.0);
-                                        state.frontier.push(FrontierEntry::new(
-                                            target,
-                                            entry.depth + 1,
-                                            depth_score + shallow_bonus + learn_boost,
-                                        ));
+                            state.seen.insert(page.url.clone());
+                            if state
+                                .simhashes
+                                .contains_near_dup(page.content_hash, SIMHASH_DUP_THRESHOLD)
+                            {
+                                state.duplicates_skipped += 1;
+                            } else {
+                                state.simhashes.insert(page.content_hash);
+                                if entry.depth < cfg.max_depth {
+                                    for link in &page.links {
+                                        if link.nofollow {
+                                            continue;
+                                        }
+                                        let Ok(target) = ParsedUrl::parse(&link.url) else {
+                                            continue;
+                                        };
+                                        if cfg.same_domain
+                                            && !allowed_hosts
+                                                .contains(target.host.trim_end_matches('.'))
+                                        {
+                                            continue;
+                                        }
+                                        if looks_like_binary(&target.path) {
+                                            continue;
+                                        }
+                                        let canon = target.canonical();
+                                        if state.seen.insert(canon.clone()) {
+                                            let depth_score =
+                                                4.0 / (1.0 + (entry.depth + 1) as f64);
+                                            let shallow_bonus =
+                                                1.0 / (1.0 + target.path_depth() as f64 * 0.25);
+                                            let learn_boost =
+                                                priorities.get(&canon).copied().unwrap_or(0.0);
+                                            state.frontier.push(FrontierEntry::new(
+                                                target,
+                                                entry.depth + 1,
+                                                depth_score + shallow_bonus + learn_boost,
+                                            ));
+                                        }
                                     }
                                 }
+                                state.fetched_count += 1;
+                                state.pages.push(page);
                             }
-                            state.fetched_count += 1;
-                            state.pages.push(page);
+                        }
+                    }
+                    UrlOutcome::NotModified => {
+                        state.not_modified_skipped += 1;
+                    }
+                    UrlOutcome::RobotsBlocked => {
+                        state.robots_blocked += 1;
+                    }
+                    UrlOutcome::SkippedNonHtml => {}
+                    UrlOutcome::Failed(err) => {
+                        state.pages_failed += 1;
+                        if state.errors.len() < 32 {
+                            state.errors.push(err);
                         }
                     }
                 }
-                UrlOutcome::NotModified => {
-                    state.not_modified_skipped += 1;
-                }
-                UrlOutcome::RobotsBlocked => {
-                    state.robots_blocked += 1;
-                }
-                UrlOutcome::SkippedNonHtml => {}
-                UrlOutcome::Failed(err) => {
-                    state.pages_failed += 1;
-                    if state.errors.len() < 32 {
-                        state.errors.push(err);
-                    }
-                }
+                cvar.notify_all();
             }
-            cvar.notify_all();
         }));
     }
 
@@ -478,8 +481,7 @@ fn process_url(
                     let Ok(target) = ParsedUrl::parse(&item.url) else {
                         continue;
                     };
-                    if cfg.same_domain
-                        && !allowed_hosts.contains(target.host.trim_end_matches('.'))
+                    if cfg.same_domain && !allowed_hosts.contains(target.host.trim_end_matches('.'))
                     {
                         continue;
                     }

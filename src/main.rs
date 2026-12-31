@@ -53,7 +53,10 @@ fn run(args: &[String]) -> Result<(), String> {
         "compact" => {
             let eng = CairnEngine::open(&state_path)?;
             let reclaimed = eng.compact()?;
-            println!("Compacted WAL ({reclaimed} bytes reclaimed) into {}", state_path.display());
+            println!(
+                "Compacted WAL ({reclaimed} bytes reclaimed) into {}",
+                state_path.display()
+            );
             Ok(())
         }
         "suggest" => {
@@ -61,7 +64,10 @@ fn run(args: &[String]) -> Result<(), String> {
             let eng = CairnEngine::open(&state_path)?;
             let resp = eng.autocomplete(&prefix, 8);
             if let Some(ans) = resp.instant_answer {
-                println!("Instant [{}]: {} = {}", ans.kind, ans.expression, ans.result);
+                println!(
+                    "Instant [{}]: {} = {}",
+                    ans.kind, ans.expression, ans.result
+                );
             }
             for s in resp.suggestions {
                 println!("  {s}");
@@ -83,7 +89,9 @@ fn run(args: &[String]) -> Result<(), String> {
             print_help();
             Ok(())
         }
-        other => Err(format!("unknown command '{other}'. Run 'cairn help' for usage.")),
+        other => Err(format!(
+            "unknown command '{other}'. Run 'cairn help' for usage."
+        )),
     }
 }
 
@@ -227,7 +235,9 @@ fn cmd_search(state_path: PathBuf, args: &[String]) -> Result<(), String> {
 
 fn cmd_click(state_path: PathBuf, args: &[String]) -> Result<(), String> {
     if args.len() < 2 {
-        return Err("usage: cairn click <query-id> <doc-id|rank> [--rank] [--dwell SECS]".to_string());
+        return Err(
+            "usage: cairn click <query-id> <doc-id|rank> [--rank] [--dwell SECS]".to_string(),
+        );
     }
     let query_id: u64 = args[0]
         .parse()
@@ -276,7 +286,11 @@ fn cmd_click(state_path: PathBuf, args: &[String]) -> Result<(), String> {
     } else {
         println!(
             "Recorded click on doc #{} (query #{}): {} pairwise LTR update(s), {} term edge(s) updated, smoothed CTR = {:.3}",
-            out.doc_id, out.query_id, out.pair_updates, out.associations_updated, out.new_query_doc_ctr
+            out.doc_id,
+            out.query_id,
+            out.pair_updates,
+            out.associations_updated,
+            out.new_query_doc_ctr
         );
     }
     Ok(())
@@ -301,7 +315,10 @@ fn cmd_rate(state_path: PathBuf, args: &[String]) -> Result<(), String> {
             let raw = args
                 .get(i + 1)
                 .ok_or_else(|| "missing value after --query-id".to_string())?;
-            query_id = Some(raw.parse::<u64>().map_err(|_| "invalid query-id".to_string())?);
+            query_id = Some(
+                raw.parse::<u64>()
+                    .map_err(|_| "invalid query-id".to_string())?,
+            );
             i += 2;
         } else {
             return Err(format!("unknown rate option '{}'", args[i]));
@@ -407,7 +424,12 @@ fn cmd_demo(state_path: PathBuf, args: &[String]) -> Result<(), String> {
     let before = engine.search("rust ranking", 5, true);
     print_search_response(&before, false);
 
-    if let Some(target) = before.hits.iter().find(|h| h.url.contains("online-ltr")).cloned() {
+    if let Some(target) = before
+        .hits
+        .iter()
+        .find(|h| h.url.contains("online-ltr"))
+        .cloned()
+    {
         println!(
             "\nSimulating user selecting '{}' (doc #{}) 4 times with long dwell (35s)...",
             target.title, target.doc_id
@@ -422,7 +444,10 @@ fn cmd_demo(state_path: PathBuf, args: &[String]) -> Result<(), String> {
     }
 
     engine.save()?;
-    println!("\nSaved demo index & learned weights to {}", state_path.display());
+    println!(
+        "\nSaved demo index & learned weights to {}",
+        state_path.display()
+    );
 
     if let Some(addr) = serve_addr {
         let shared = Arc::new(Mutex::new(engine));
@@ -444,13 +469,20 @@ fn cmd_repl(state_path: PathBuf) -> Result<(), String> {
         engine.index.term_count(),
         state_path.display()
     );
-    println!("Commands: crawl <url> | search <q> | explain <q> | click <rank> [dwell_s] | rate <doc_id> <up|down> | stats | save | reset | demo | quit");
+    println!(
+        "Commands: crawl <url> | search <q> | explain <q> | click <rank> [dwell_s] | rate <doc_id> <up|down> | stats | save | reset | demo | quit"
+    );
 
     loop {
         print!("cairn> ");
         let _ = stdout.flush();
         let mut line = String::new();
-        if stdin.lock().read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+        if stdin
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?
+            == 0
+        {
             break;
         }
         let trimmed = line.trim();
@@ -526,7 +558,10 @@ fn cmd_repl(state_path: PathBuf) -> Result<(), String> {
                         let _ = engine.save();
                         println!(
                             "Learned from click on rank {rank} (doc #{}): {} LTR updates, {} term edges, CTR={:.3}",
-                            out.doc_id, out.pair_updates, out.associations_updated, out.new_query_doc_ctr
+                            out.doc_id,
+                            out.pair_updates,
+                            out.associations_updated,
+                            out.new_query_doc_ctr
                         );
                     }
                     Err(e) => println!("error: {e}"),
@@ -581,7 +616,10 @@ fn cmd_repl(state_path: PathBuf) -> Result<(), String> {
                     let _ = engine.save();
                     println!(
                         "Crawled embedded demo site ({}): {} pages indexed, {} robots-blocked, {} near-dups skipped.",
-                        site.base_url, report.pages_indexed, report.robots_blocked, report.duplicates_skipped
+                        site.base_url,
+                        report.pages_indexed,
+                        report.robots_blocked,
+                        report.duplicates_skipped
                     );
                 }
                 Err(e) => println!("error: {e}"),
@@ -611,7 +649,10 @@ fn print_search_response(resp: &cairn_search::SearchResponse, explain: bool) {
         if resp.adapted { "adaptive" } else { "baseline" }
     );
     if let Some(ans) = &resp.instant_answer {
-        println!("  Instant Answer [{}]: {} = {}", ans.kind, ans.expression, ans.result);
+        println!(
+            "  Instant Answer [{}]: {} = {}",
+            ans.kind, ans.expression, ans.result
+        );
     }
     if !resp.expanded_terms.is_empty() {
         let formatted: Vec<String> = resp
@@ -698,7 +739,11 @@ fn print_stats(engine: &CairnEngine) {
     if !assocs.is_empty() {
         println!("\nTop Learned Term Associations:");
         for (src, dst, w) in assocs {
-            println!("  {} -> {} ({w:.2})", engine.index.display_word(&src), engine.index.display_word(&dst));
+            println!(
+                "  {} -> {} ({w:.2})",
+                engine.index.display_word(&src),
+                engine.index.display_word(&dst)
+            );
         }
     }
     let top_pr = engine.index.top_pagerank(5);
@@ -732,7 +777,10 @@ fn cmd_diagnose(state_path: PathBuf) -> Result<(), String> {
     );
     println!(
         "  learning: term_associations={} reformulations={} linear_healthy={} recurrent_healthy={}",
-        d.term_associations, d.reformulations, d.linear_weights_healthy, d.recurrent_weights_healthy
+        d.term_associations,
+        d.reformulations,
+        d.linear_weights_healthy,
+        d.recurrent_weights_healthy
     );
     println!("  live_cache_queries: {}", d.live_cache_queries);
     Ok(())

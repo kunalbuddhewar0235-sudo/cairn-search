@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::crawler::CrawlConfig;
-use crate::engine::{round4, CairnEngine};
+use crate::engine::{CairnEngine, round4};
 use crate::http_client::decode_chunked;
 use crate::json::Json;
 use crate::safety::RateLimiter;
@@ -38,7 +38,9 @@ impl Default for ServerConfig {
         Self {
             block_private_ips: false,
             cors_origin: "http://127.0.0.1".to_string(),
-            api_token: std::env::var("CAIRN_API_TOKEN").ok().filter(|s| !s.is_empty()),
+            api_token: std::env::var("CAIRN_API_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty()),
         }
     }
 }
@@ -50,9 +52,7 @@ pub fn serve(
     shutdown: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(addr).map_err(|e| format!("failed to bind {addr}: {e}"))?;
-    let is_loopback = listener
-        .local_addr()
-        .is_ok_and(|a| a.ip().is_loopback());
+    let is_loopback = listener.local_addr().is_ok_and(|a| a.ip().is_loopback());
     let cfg = ServerConfig {
         block_private_ips: !is_loopback,
         cors_origin: if is_loopback {
@@ -60,7 +60,9 @@ pub fn serve(
         } else {
             String::new()
         },
-        api_token: std::env::var("CAIRN_API_TOKEN").ok().filter(|s| !s.is_empty()),
+        api_token: std::env::var("CAIRN_API_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty()),
     };
     serve_with_config(listener, engine, shutdown, cfg)
 }
@@ -107,22 +109,24 @@ pub fn serve_with_config(
         let cfg = Arc::clone(&cfg);
         let save_lock = Arc::clone(&save_lock);
 
-        workers.push(thread::spawn(move || loop {
-            let stream = {
-                let (lock, cvar) = &*queue;
-                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if let Some(conn) = q.pop_front() {
-                        break conn;
+        workers.push(thread::spawn(move || {
+            loop {
+                let stream = {
+                    let (lock, cvar) = &*queue;
+                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(conn) = q.pop_front() {
+                            break conn;
+                        }
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let res = cvar.wait_timeout(q, Duration::from_millis(50));
+                        q = res.unwrap_or_else(|e| e.into_inner()).0;
                     }
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let res = cvar.wait_timeout(q, Duration::from_millis(50));
-                    q = res.unwrap_or_else(|e| e.into_inner()).0;
-                }
-            };
-            let _ = handle_connection(stream, &engine, &cfg, &save_lock);
+                };
+                let _ = handle_connection(stream, &engine, &cfg, &save_lock);
+            }
         }));
     }
 
@@ -138,7 +142,14 @@ pub fn serve_with_config(
                     .allow(peer.ip());
                 if !allowed {
                     let body = r#"{"error":"rate limit exceeded"}"#;
-                    let _ = write_response(&mut stream, 429, "Too Many Requests", body, None, &cfg.cors_origin);
+                    let _ = write_response(
+                        &mut stream,
+                        429,
+                        "Too Many Requests",
+                        body,
+                        None,
+                        &cfg.cors_origin,
+                    );
                     continue;
                 }
                 let (lock, cvar) = &*queue;
@@ -146,7 +157,14 @@ pub fn serve_with_config(
                 if q.len() >= MAX_QUEUED_CONNS {
                     drop(q);
                     let body = r#"{"error":"server busy"}"#;
-                    let _ = write_response(&mut stream, 503, "Service Unavailable", body, None, &cfg.cors_origin);
+                    let _ = write_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        body,
+                        None,
+                        &cfg.cors_origin,
+                    );
                 } else {
                     q.push_back(stream);
                     cvar.notify_one();
@@ -192,7 +210,14 @@ fn handle_connection(
         Ok(None) => return Ok(()),
         Err(msg) => {
             let body = json_error_body(&msg);
-            return write_response(&mut stream, 400, "Bad Request", &body, None, &cfg.cors_origin);
+            return write_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                &body,
+                None,
+                &cfg.cors_origin,
+            );
         }
     };
 
@@ -209,14 +234,17 @@ fn require_auth(req: &ParsedRequest, cfg: &ServerConfig) -> bool {
     let Some(expected) = &cfg.api_token else {
         return true;
     };
-    let provided = req
-        .headers
-        .get("authorization")
-        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")));
+    let provided = req.headers.get("authorization").and_then(|v| {
+        v.strip_prefix("Bearer ")
+            .or_else(|| v.strip_prefix("bearer "))
+    });
     provided == Some(expected.as_str())
 }
 
-fn flush_snapshot(snap: Option<(std::path::PathBuf, Vec<u8>)>, save_lock: &Arc<Mutex<()>>) -> Result<(), String> {
+fn flush_snapshot(
+    snap: Option<(std::path::PathBuf, Vec<u8>)>,
+    save_lock: &Arc<Mutex<()>>,
+) -> Result<(), String> {
     if let Some((path, bytes)) = snap {
         let _guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
         write_state_bytes(&path, &bytes)?;
@@ -241,8 +269,14 @@ fn route_request(
             }
             let mut info = Json::object();
             info.insert("engine", Json::String("cairn-search".to_string()));
-            info.insert("version", Json::String(env!("CARGO_PKG_VERSION").to_string()));
-            info.insert("tls_backend", Json::String(crate::engine::tls_backend_name().to_string()));
+            info.insert(
+                "version",
+                Json::String(env!("CARGO_PKG_VERSION").to_string()),
+            );
+            info.insert(
+                "tls_backend",
+                Json::String(crate::engine::tls_backend_name().to_string()),
+            );
             info.insert(
                 "endpoints",
                 Json::Array(vec![
@@ -315,7 +349,12 @@ fn route_request(
 
             let mut eng = engine.lock().unwrap_or_else(|e| e.into_inner());
             let resp = eng.search(q, limit, adapt);
-            (200, "OK", None, CairnEngine::search_response_json(&resp, explain))
+            (
+                200,
+                "OK",
+                None,
+                CairnEngine::search_response_json(&resp, explain),
+            )
         }
 
         "/api/feedback/click" => {
@@ -330,7 +369,11 @@ fn route_request(
                 Err(e) => return error_json(400, "Bad Request", &format!("invalid JSON: {e}")),
             };
             let Some(query_id) = parsed.get("query_id").and_then(Json::as_u64) else {
-                return error_json(400, "Bad Request", "missing non-negative integer 'query_id'");
+                return error_json(
+                    400,
+                    "Bad Request",
+                    "missing non-negative integer 'query_id'",
+                );
             };
             let dwell_secs = if let Some(val) = parsed.get("dwell_secs") {
                 let Some(d) = val.as_f64() else {
@@ -359,7 +402,11 @@ fn route_request(
                 } else if let Some(rank) = parsed.get("rank").and_then(Json::as_u64) {
                     eng.record_click_by_rank(query_id, rank as usize, dwell_secs)
                 } else {
-                    return error_json(400, "Bad Request", "provide either 'doc_id' or 1-based 'rank'");
+                    return error_json(
+                        400,
+                        "Bad Request",
+                        "provide either 'doc_id' or 1-based 'rank'",
+                    );
                 }
             };
 
@@ -370,8 +417,14 @@ fn route_request(
                     o.insert("query_id", Json::Number(out.query_id as f64));
                     o.insert("doc_id", Json::Number(out.doc_id as f64));
                     o.insert("pair_updates", Json::Number(out.pair_updates as f64));
-                    o.insert("associations_updated", Json::Number(out.associations_updated as f64));
-                    o.insert("new_query_doc_ctr", Json::Number(round4(out.new_query_doc_ctr)));
+                    o.insert(
+                        "associations_updated",
+                        Json::Number(out.associations_updated as f64),
+                    );
+                    o.insert(
+                        "new_query_doc_ctr",
+                        Json::Number(round4(out.new_query_doc_ctr)),
+                    );
                     o.insert("deduplicated", Json::Bool(out.deduplicated));
                     (200, "OK", None, o)
                 }
@@ -409,7 +462,10 @@ fn route_request(
                     o.insert("ok", Json::Bool(true));
                     o.insert("doc_id", Json::Number(out.doc_id as f64));
                     o.insert("pair_updates", Json::Number(out.pair_updates as f64));
-                    o.insert("associations_updated", Json::Number(out.associations_updated as f64));
+                    o.insert(
+                        "associations_updated",
+                        Json::Number(out.associations_updated as f64),
+                    );
                     (200, "OK", None, o)
                 }
                 Err(e) => error_json(404, "Not Found", &e),
@@ -444,7 +500,11 @@ fn route_request(
 
             if let Some(mp_val) = parsed.get("max_pages") {
                 let Some(mp) = mp_val.as_u64() else {
-                    return error_json(400, "Bad Request", "'max_pages' must be a positive integer");
+                    return error_json(
+                        400,
+                        "Bad Request",
+                        "'max_pages' must be a positive integer",
+                    );
                 };
                 if mp == 0 || mp > 500 {
                     return error_json(400, "Bad Request", "'max_pages' must be between 1 and 500");
@@ -486,9 +546,18 @@ fn route_request(
             o.insert("pages_indexed", Json::Number(report.pages_indexed as f64));
             o.insert("pages_failed", Json::Number(report.pages_failed as f64));
             o.insert("robots_blocked", Json::Number(report.robots_blocked as f64));
-            o.insert("duplicates_skipped", Json::Number(report.duplicates_skipped as f64));
-            o.insert("not_modified_skipped", Json::Number(report.not_modified_skipped as f64));
-            o.insert("sitemap_urls_found", Json::Number(report.sitemap_urls_found as f64));
+            o.insert(
+                "duplicates_skipped",
+                Json::Number(report.duplicates_skipped as f64),
+            );
+            o.insert(
+                "not_modified_skipped",
+                Json::Number(report.not_modified_skipped as f64),
+            );
+            o.insert(
+                "sitemap_urls_found",
+                Json::Number(report.sitemap_urls_found as f64),
+            );
             o.insert("elapsed_ms", Json::Number(report.elapsed_ms as f64));
             o.insert("total_documents", Json::Number(total_docs as f64));
             o.insert(

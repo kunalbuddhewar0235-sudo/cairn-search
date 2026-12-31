@@ -90,7 +90,9 @@ fn read_wal_str(payload: &[u8], pos: &mut usize) -> Option<String> {
     if len > MAX_WAL_STRING_BYTES || *pos + len > payload.len() {
         return None;
     }
-    let s = std::str::from_utf8(&payload[*pos..*pos + len]).ok()?.to_string();
+    let s = std::str::from_utf8(&payload[*pos..*pos + len])
+        .ok()?
+        .to_string();
     *pos += len;
     Some(s)
 }
@@ -246,7 +248,8 @@ pub fn wal_size_bytes(state_path: &Path) -> u64 {
 pub fn clear_wal(state_path: &Path) -> Result<(), String> {
     let path = wal_path_for(state_path);
     if path.exists() {
-        fs::remove_file(&path).map_err(|e| format!("failed to clear WAL {}: {e}", path.display()))?;
+        fs::remove_file(&path)
+            .map_err(|e| format!("failed to clear WAL {}: {e}", path.display()))?;
     }
     Ok(())
 }
@@ -321,7 +324,10 @@ fn decode_op(payload: &[u8]) -> Option<WalOp> {
                 if payload.len() != 1 + 1 + 8 + 4 + 4 {
                     return None;
                 }
-                (Some(u64::from_le_bytes(payload[2..10].try_into().ok()?)), 10)
+                (
+                    Some(u64::from_le_bytes(payload[2..10].try_into().ok()?)),
+                    10,
+                )
             } else {
                 if payload.len() != 1 + 1 + 4 + 4 {
                     return None;
@@ -393,7 +399,8 @@ mod tests {
 
     #[test]
     fn wal_appends_replays_and_tolerates_torn_tail() {
-        let base = std::env::temp_dir().join(format!("cairn_wal_test_{}.state", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("cairn_wal_test_{}.state", std::process::id()));
         let _ = clear_wal(&base);
 
         append_wal(
@@ -429,7 +436,10 @@ mod tests {
         .unwrap();
 
         // Simulate torn write at tail
-        let mut f = OpenOptions::new().append(true).open(wal_path_for(&base)).unwrap();
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(wal_path_for(&base))
+            .unwrap();
         f.write_all(&[99, 0, 0, 0, 1, 2, 3]).unwrap();
 
         let replayed = read_wal(&base);

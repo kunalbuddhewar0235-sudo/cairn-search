@@ -11,16 +11,16 @@ use std::sync::Arc;
 use crate::crawler::{self, CrawlConfig, CrawlReport, CrawledPage};
 use crate::html::build_snippet;
 use crate::index::{CandidateMatch, DocId, DocProvenance, Document, ParsedQuery, SearchIndex};
-use crate::instant::{compute_instant_answer, InstantAnswer};
+use crate::instant::{InstantAnswer, compute_instant_answer};
 use crate::json::Json;
 use crate::learning::{
-    unix_now, FeedbackOutcome, LearningEngine, RankFeatures, FEATURE_NAMES, NUM_FEATURES,
+    FEATURE_NAMES, FeedbackOutcome, LearningEngine, NUM_FEATURES, RankFeatures, unix_now,
 };
-use crate::live::{live_keyword_search, LiveSearchResult};
+use crate::live::{LiveSearchResult, live_keyword_search};
 use crate::safety::inspect_url_safety;
-use crate::storage::{load_state, peek_state_version, save_state, FORMAT_VERSION};
+use crate::storage::{FORMAT_VERSION, load_state, peek_state_version, save_state};
 use crate::text::{fnv1a_64, unique_stems};
-use crate::wal::{append_wal, clear_wal, inspect_wal, read_wal, wal_size_bytes, WalOp};
+use crate::wal::{WalOp, append_wal, clear_wal, inspect_wal, read_wal, wal_size_bytes};
 
 const MAX_RETRIEVAL_CACHE: usize = 256;
 const MAX_QUERY_CACHE: usize = 256;
@@ -106,7 +106,12 @@ impl LiveResultCache {
         }
     }
 
-    pub fn insert(&mut self, query: &str, results: &[LiveSearchResult], now: u64) -> Vec<CachedLiveHit> {
+    pub fn insert(
+        &mut self,
+        query: &str,
+        results: &[LiveSearchResult],
+        now: u64,
+    ) -> Vec<CachedLiveHit> {
         let key = normalized_query_cache_key(query);
         self.evict_expired(now);
         if !self.entries.contains_key(&key)
@@ -452,10 +457,7 @@ impl CairnEngine {
 
     /// Current companion WAL byte size on disk.
     pub fn wal_bytes(&self) -> u64 {
-        self.state_path
-            .as_deref()
-            .map(wal_size_bytes)
-            .unwrap_or(0)
+        self.state_path.as_deref().map(wal_size_bytes).unwrap_or(0)
     }
 
     /// Snapshot adaptive priorities and conditional-GET validators so crawling can run without holding a lock.
@@ -466,7 +468,10 @@ impl CairnEngine {
             .iter()
             .map(|(&id, doc)| (id, doc.url.clone()))
             .collect();
-        (self.learner.crawl_priorities(&doc_urls), self.index.url_validators())
+        (
+            self.learner.crawl_priorities(&doc_urls),
+            self.index.url_validators(),
+        )
     }
 
     /// Merge verified crawled pages into the permanent index, preserving existing anchors.
@@ -557,7 +562,8 @@ impl CairnEngine {
                     && h.features.0[0] >= min_rel
             })
             .count();
-        let confidence = ((strong_crawled as f64 / 3.0) * 0.65 + (crawled_hits as f64 / 6.0) * 0.35)
+        let confidence = ((strong_crawled as f64 / 3.0) * 0.65
+            + (crawled_hits as f64 / 6.0) * 0.35)
             .clamp(0.0, 1.0);
         if strong_crawled >= 2 && crawled_hits >= 5 {
             LiveDecision {
@@ -588,7 +594,7 @@ impl CairnEngine {
 
     /// Execute a search combining verified corpus hits with any fresh, exact-query-keyed live cache hits.
     pub fn search(&mut self, query: &str, limit: usize, adapt: bool) -> SearchResponse {
-        self.search_internal(query, limit, adapt, None, None)
+        self.search_internal(query, limit, adapt, None, None, None)
     }
 
     /// Cache live hits strictly under `query`'s normalized signature (NEVER inserts into main index)
@@ -603,12 +609,37 @@ impl CairnEngine {
     ) -> SearchResponse {
         let now = unix_now();
         let cached = self.live_cache.insert(query, live_results, now);
-        self.search_internal(query, limit, adapt, Some(cached), existing_query_id)
+        self.search_internal(query, limit, adapt, Some(cached), existing_query_id, None)
+    }
+
+    /// Cache live hits under `query`'s normalized signature and merge live autocomplete
+    /// suggestions (Google Suggest / DuckDuckGo AC) into `SearchResponse::related_queries`.
+    pub fn apply_live_bundle_for_query(
+        &mut self,
+        existing_query_id: Option<u64>,
+        query: &str,
+        live_results: &[LiveSearchResult],
+        live_suggestions: &[String],
+        limit: usize,
+        adapt: bool,
+    ) -> SearchResponse {
+        let now = unix_now();
+        let cached = self.live_cache.insert(query, live_results, now);
+        self.search_internal(
+            query,
+            limit,
+            adapt,
+            Some(cached),
+            existing_query_id,
+            Some(live_suggestions),
+        )
     }
 
     /// Cache live results strictly in the bounded query-keyed live cache without polluting BM25F.
     pub fn cache_live_results(&mut self, query: &str, live_results: &[LiveSearchResult]) -> usize {
-        self.live_cache.insert(query, live_results, unix_now()).len()
+        self.live_cache
+            .insert(query, live_results, unix_now())
+            .len()
     }
 
     fn search_internal(
@@ -618,6 +649,7 @@ impl CairnEngine {
         adapt: bool,
         live_override: Option<Vec<CachedLiveHit>>,
         reuse_query_id: Option<u64>,
+        extra_suggestions: Option<&[String]>,
     ) -> SearchResponse {
         let trimmed = query.trim();
         let instant_answer = compute_instant_answer(trimmed);
@@ -713,8 +745,14 @@ impl CairnEngine {
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
             let (ctr, global_q, dwell_q, recency, semantic, explore) = if adapt {
-                self.learner
-                    .learned_features(sig, q_stems, cand.doc_id, key_stems, doc.fetched_at, now)
+                self.learner.learned_features(
+                    sig,
+                    q_stems,
+                    cand.doc_id,
+                    key_stems,
+                    doc.fetched_at,
+                    now,
+                )
             } else {
                 let age_days = now.saturating_sub(doc.fetched_at) as f64 / 86_400.0;
                 (0.12, 0.0, 0.0, (-age_days / 45.0).exp(), 0.0, 0.0)
@@ -751,7 +789,14 @@ impl CairnEngine {
             };
             total_score += rec_delta;
             seen_urls.insert(doc.url.trim().trim_end_matches('/').to_ascii_lowercase());
-            scored.push((total_score, rec_delta, features, contributions, Some(cand_idx), None));
+            scored.push((
+                total_score,
+                rec_delta,
+                features,
+                contributions,
+                Some(cand_idx),
+                None,
+            ));
         }
 
         // Merge ONLY temporary live hits belonging to THIS exact normalized query key.
@@ -1033,23 +1078,33 @@ impl CairnEngine {
         let mut spell_suggestions = Vec::new();
         if hits.len() < 3 && instant_answer.is_none() {
             for raw_word in trimmed.split_whitespace() {
-                if raw_word.starts_with('-')
-                    || raw_word.contains(':')
-                    || raw_word.ends_with('*')
-                {
+                if raw_word.starts_with('-') || raw_word.contains(':') || raw_word.ends_with('*') {
                     continue;
                 }
-                let clean: String = raw_word
-                    .chars()
-                    .filter(|c| c.is_alphanumeric())
-                    .collect();
+                let clean: String = raw_word.chars().filter(|c| c.is_alphanumeric()).collect();
                 if let Some(suggestion) = self.index.suggest_spelling(&clean) {
                     spell_suggestions.push((clean, suggestion));
                 }
             }
         }
 
-        let related_queries = self.learner.related_queries(trimmed, 4);
+        let mut related_queries = self.learner.related_queries(trimmed, 4);
+        if let Some(extra) = extra_suggestions {
+            let qlow = trimmed.to_ascii_lowercase();
+            for s in extra {
+                let clean = s.trim();
+                let slow = clean.to_ascii_lowercase();
+                if !clean.is_empty()
+                    && slow != qlow
+                    && !related_queries
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(clean))
+                    && related_queries.len() < 8
+                {
+                    related_queries.push(clean.to_string());
+                }
+            }
+        }
         let expanded_terms_display: Vec<(String, f64)> = expanded_terms
             .iter()
             .map(|(stem, w)| (self.index.display_word(stem), *w))
@@ -1141,9 +1196,12 @@ impl CairnEngine {
     }
 
     pub fn serialize_snapshot(&self) -> Option<(PathBuf, Vec<u8>)> {
-        self.state_path
-            .as_ref()
-            .map(|p| (p.clone(), crate::storage::serialize_state(&self.index, &self.learner)))
+        self.state_path.as_ref().map(|p| {
+            (
+                p.clone(),
+                crate::storage::serialize_state(&self.index, &self.learner),
+            )
+        })
     }
 
     /// Record click feedback and append to WAL in O(1) microseconds (works for both crawled & cached live hits).
@@ -1360,7 +1418,10 @@ impl CairnEngine {
                 DocProvenance::Crawled => crawled_docs += 1,
                 DocProvenance::LegacyUnknown => {
                     legacy_unknown_docs += 1;
-                    if doc.body.len() < 360 && doc.outgoing_urls.is_empty() && doc.incoming_anchors.is_empty() {
+                    if doc.body.len() < 360
+                        && doc.outgoing_urls.is_empty()
+                        && doc.incoming_anchors.is_empty()
+                    {
                         suspect_short_legacy_docs += 1;
                     }
                 }
@@ -1386,7 +1447,12 @@ impl CairnEngine {
             wal_bytes,
             wal_has_corrupt_tail,
             live_cache_queries: self.live_cache.len(),
-            term_associations: self.learner.term_associations.values().map(HashMap::len).sum(),
+            term_associations: self
+                .learner
+                .term_associations
+                .values()
+                .map(HashMap::len)
+                .sum(),
             reformulations: self.learner.reformulations.len(),
             linear_weights_healthy,
             recurrent_weights_healthy: self.learner.recurrent.is_healthy(),
@@ -1461,36 +1527,86 @@ impl CairnEngine {
     pub fn stats_json(&self) -> Json {
         let diag = self.diagnose();
         let mut root = Json::object();
-        root.insert("version", Json::String(env!("CARGO_PKG_VERSION").to_string()));
+        root.insert(
+            "version",
+            Json::String(env!("CARGO_PKG_VERSION").to_string()),
+        );
         root.insert("documents", Json::Number(self.index.doc_count() as f64));
         root.insert("crawled_docs", Json::Number(diag.crawled_docs as f64));
-        root.insert("legacy_unknown_docs", Json::Number(diag.legacy_unknown_docs as f64));
-        root.insert("live_snapshot_docs", Json::Number(diag.live_snapshot_docs as f64));
-        root.insert("live_cache_queries", Json::Number(diag.live_cache_queries as f64));
+        root.insert(
+            "legacy_unknown_docs",
+            Json::Number(diag.legacy_unknown_docs as f64),
+        );
+        root.insert(
+            "live_snapshot_docs",
+            Json::Number(diag.live_snapshot_docs as f64),
+        );
+        root.insert(
+            "live_cache_queries",
+            Json::Number(diag.live_cache_queries as f64),
+        );
         root.insert("unique_terms", Json::Number(self.index.term_count() as f64));
-        root.insert("vocabulary_size", Json::Number(self.index.vocab.len() as f64));
+        root.insert(
+            "vocabulary_size",
+            Json::Number(self.index.vocab.len() as f64),
+        );
         root.insert("wal_bytes", Json::Number(self.wal_bytes() as f64));
         root.insert("tls_backend", Json::String(tls_backend_name().to_string()));
-        root.insert("recurrent_loops", Json::Number(self.learner.recurrent.loop_count as f64));
-        root.insert("recurrent_updates", Json::Number(self.learner.recurrent.updates as f64));
-        root.insert("recurrent_healthy", Json::Bool(diag.recurrent_weights_healthy));
-        root.insert("total_searches", Json::Number(self.learner.total_searches as f64));
-        root.insert("total_clicks", Json::Number(self.learner.total_clicks as f64));
-        root.insert("total_ratings", Json::Number(self.learner.total_ratings as f64));
-        root.insert("total_ltr_updates", Json::Number(self.learner.total_ltr_updates as f64));
-        root.insert("mean_reciprocal_rank", Json::Number(round4(self.learner.mean_reciprocal_rank())));
-        root.insert("recent_mrr", Json::Number(round4(self.learner.recent_mrr())));
-        root.insert("avg_click_rank", Json::Number(round4(self.learner.avg_click_rank())));
+        root.insert(
+            "recurrent_loops",
+            Json::Number(self.learner.recurrent.loop_count as f64),
+        );
+        root.insert(
+            "recurrent_updates",
+            Json::Number(self.learner.recurrent.updates as f64),
+        );
+        root.insert(
+            "recurrent_healthy",
+            Json::Bool(diag.recurrent_weights_healthy),
+        );
+        root.insert(
+            "total_searches",
+            Json::Number(self.learner.total_searches as f64),
+        );
+        root.insert(
+            "total_clicks",
+            Json::Number(self.learner.total_clicks as f64),
+        );
+        root.insert(
+            "total_ratings",
+            Json::Number(self.learner.total_ratings as f64),
+        );
+        root.insert(
+            "total_ltr_updates",
+            Json::Number(self.learner.total_ltr_updates as f64),
+        );
+        root.insert(
+            "mean_reciprocal_rank",
+            Json::Number(round4(self.learner.mean_reciprocal_rank())),
+        );
+        root.insert(
+            "recent_mrr",
+            Json::Number(round4(self.learner.recent_mrr())),
+        );
+        root.insert(
+            "avg_click_rank",
+            Json::Number(round4(self.learner.avg_click_rank())),
+        );
 
         let mut weights = Vec::with_capacity(NUM_FEATURES);
         for i in 0..NUM_FEATURES {
             let mut item = Json::object();
             item.insert("feature", Json::String(FEATURE_NAMES[i].to_string()));
-            item.insert("initial", Json::Number(round4(self.learner.initial_weights[i])));
+            item.insert(
+                "initial",
+                Json::Number(round4(self.learner.initial_weights[i])),
+            );
             item.insert("current", Json::Number(round4(self.learner.weights[i])));
             item.insert(
                 "delta",
-                Json::Number(round4(self.learner.weights[i] - self.learner.initial_weights[i])),
+                Json::Number(round4(
+                    self.learner.weights[i] - self.learner.initial_weights[i],
+                )),
             );
             weights.push(item);
         }
@@ -1615,7 +1731,10 @@ impl CairnEngine {
                 o.insert("query_coverage", Json::Number(round4(h.query_coverage)));
                 o.insert("matched_terms", Json::Number(h.matched_terms as f64));
                 o.insert("expanded_hits", Json::Number(h.expanded_hits as f64));
-                o.insert("provenance", Json::String(h.provenance.as_str().to_string()));
+                o.insert(
+                    "provenance",
+                    Json::String(h.provenance.as_str().to_string()),
+                );
                 o.insert("is_live", Json::Bool(h.is_live));
                 o.insert("source", Json::String(h.source.clone()));
                 if explain {
@@ -1662,10 +1781,19 @@ impl CairnEngine {
         o.insert("title", Json::String(doc.title.clone()));
         o.insert("description", Json::String(doc.description.clone()));
         o.insert("headings", Json::String(doc.headings.clone()));
-        o.insert("provenance", Json::String(doc.provenance.as_str().to_string()));
+        o.insert(
+            "provenance",
+            Json::String(doc.provenance.as_str().to_string()),
+        );
         o.insert("pagerank", Json::Number(round4(doc.pagerank)));
-        o.insert("incoming_anchor_count", Json::Number(doc.incoming_anchors.len() as f64));
-        o.insert("outgoing_link_count", Json::Number(doc.outgoing_urls.len() as f64));
+        o.insert(
+            "incoming_anchor_count",
+            Json::Number(doc.incoming_anchors.len() as f64),
+        );
+        o.insert(
+            "outgoing_link_count",
+            Json::Number(doc.outgoing_urls.len() as f64),
+        );
         o.insert("depth", Json::Number(doc.depth as f64));
         o.insert("fetched_at", Json::Number(doc.fetched_at as f64));
         if let Some(e) = &doc.etag {

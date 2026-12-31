@@ -222,10 +222,8 @@ impl ElasticRecurrentRanker {
             c0_vals[t] = c0;
             let mut next = [0.0; LATENT_DIM];
             for i in 0..LATENT_DIM {
-                let mut acc = self.b_r[i]
-                    + self.w_rein[i] * h_in[i]
-                    + self.w_c0[i] * c0
-                    + self.w_c1[i] * c1;
+                let mut acc =
+                    self.b_r[i] + self.w_rein[i] * h_in[i] + self.w_c0[i] * c0 + self.w_c1[i] * c1;
                 let row = &self.w_h[i];
                 for j in 0..LATENT_DIM {
                     acc += row[j] * h_prev[j];
@@ -286,7 +284,8 @@ impl ElasticRecurrentRanker {
 
     /// Return `false` if any recurrent parameter became non-finite or exploded past safe bounds.
     pub fn is_healthy(&self) -> bool {
-        let ok_arr = |a: &[f64; LATENT_DIM], lim: f64| a.iter().all(|v| v.is_finite() && v.abs() <= lim);
+        let ok_arr =
+            |a: &[f64; LATENT_DIM], lim: f64| a.iter().all(|v| v.is_finite() && v.abs() <= lim);
         ok_arr(&self.w_in, 2.6)
             && ok_arr(&self.b_in, 1.6)
             && ok_arr(&self.w_rein, 1.6)
@@ -425,8 +424,7 @@ impl ElasticRecurrentRanker {
         for i in 0..LATENT_DIM {
             self.w_in[i] = (self.w_in[i] * decay + safe_lr * grads.w_in[i]).clamp(-2.5, 2.5);
             self.b_in[i] = (self.b_in[i] * decay + safe_lr * grads.b_in[i]).clamp(-1.5, 1.5);
-            self.w_rein[i] =
-                (self.w_rein[i] * decay + safe_lr * grads.w_rein[i]).clamp(-1.5, 1.5);
+            self.w_rein[i] = (self.w_rein[i] * decay + safe_lr * grads.w_rein[i]).clamp(-1.5, 1.5);
             self.w_c0[i] = (self.w_c0[i] * decay + safe_lr * grads.w_c0[i]).clamp(-1.0, 1.0);
             self.w_c1[i] = (self.w_c1[i] * decay + safe_lr * grads.w_c1[i]).clamp(-1.0, 1.0);
             self.b_r[i] = (self.b_r[i] * decay + safe_lr * grads.b_r[i]).clamp(-1.5, 1.5);
@@ -553,14 +551,20 @@ mod tests {
         let s1 = model.forward(&good, 1).0;
         let s4 = model.forward(&good, 4).0;
         assert!(s1.is_finite() && s4.is_finite());
-        assert!((s4 - s1).abs() > 1e-6, "loop depth conditioning should refine latent score");
+        assert!(
+            (s4 - s1).abs() > 1e-6,
+            "loop depth conditioning should refine latent score"
+        );
 
         let before = model.refine(&good) - model.refine(&bad);
         for _ in 0..25 {
             model.train_pair(&good, &bad, 0.08, 0.001);
         }
         let after = model.refine(&good) - model.refine(&bad);
-        assert!(after > before, "expected margin to improve: {before} -> {after}");
+        assert!(
+            after > before,
+            "expected margin to improve: {before} -> {after}"
+        );
         assert!(
             model.refine(&good).abs() <= MAX_RECURRENT_DELTA + 1e-12
                 && model.refine(&bad).abs() <= MAX_RECURRENT_DELTA + 1e-12,
@@ -589,19 +593,20 @@ mod tests {
             let mut g = RankerGrads::zeros();
             model.bptt_accumulate(&tr, 1.0, &mut g);
 
-            let check = |name: &str, analytic: f64, mutate: &dyn Fn(&mut ElasticRecurrentRanker, f64)| {
-                let mut plus = model.clone();
-                mutate(&mut plus, eps);
-                let mut minus = model.clone();
-                mutate(&mut minus, -eps);
-                let numeric = (plus.forward(&x, k).0 - minus.forward(&x, k).0) / (2.0 * eps);
-                let diff = (analytic - numeric).abs();
-                let denom = analytic.abs().max(numeric.abs()).max(1e-6);
-                assert!(
-                    diff < 1e-6 || diff / denom < 1e-4,
-                    "k={k} {name}: analytic={analytic:.8} numeric={numeric:.8} diff={diff:.8}"
-                );
-            };
+            let check =
+                |name: &str, analytic: f64, mutate: &dyn Fn(&mut ElasticRecurrentRanker, f64)| {
+                    let mut plus = model.clone();
+                    mutate(&mut plus, eps);
+                    let mut minus = model.clone();
+                    mutate(&mut minus, -eps);
+                    let numeric = (plus.forward(&x, k).0 - minus.forward(&x, k).0) / (2.0 * eps);
+                    let diff = (analytic - numeric).abs();
+                    let denom = analytic.abs().max(numeric.abs()).max(1e-6);
+                    assert!(
+                        diff < 1e-6 || diff / denom < 1e-4,
+                        "k={k} {name}: analytic={analytic:.8} numeric={numeric:.8} diff={diff:.8}"
+                    );
+                };
 
             check("w_in[0]", g.w_in[0], &|m, d| m.w_in[0] += d);
             check("b_in[3]", g.b_in[3], &|m, d| m.b_in[3] += d);

@@ -104,10 +104,9 @@ impl RobotsPolicy {
         let mut wildcard_delay = None;
 
         for g in groups {
-            let exact_match = g
-                .agents
-                .iter()
-                .any(|a| a != "*" && (a == &token || token.contains(a.as_str()) || a.contains(&token)));
+            let exact_match = g.agents.iter().any(|a| {
+                a != "*" && (a == &token || token.contains(a.as_str()) || a.contains(&token))
+            });
             let is_wildcard = g.agents.iter().any(|a| a == "*");
             if exact_match {
                 specific_rules.extend(g.rules);
@@ -146,7 +145,8 @@ impl RobotsPolicy {
                 match best {
                     None => best = Some((specificity, rule.allow)),
                     Some((best_len, best_allow)) => {
-                        if specificity > best_len || (specificity == best_len && rule.allow && !best_allow)
+                        if specificity > best_len
+                            || (specificity == best_len && rule.allow && !best_allow)
                         {
                             best = Some((specificity, rule.allow));
                         }

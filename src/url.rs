@@ -32,7 +32,9 @@ impl ParsedUrl {
                 return Err(format!("unsupported URL scheme: {s}"));
             }
         } else {
-            return Err(format!("missing http:// or https:// scheme in URL: {trimmed}"));
+            return Err(format!(
+                "missing http:// or https:// scheme in URL: {trimmed}"
+            ));
         };
 
         // Strip fragment (#...)
@@ -366,7 +368,10 @@ mod tests {
 
     #[test]
     fn percent_decode_query() {
-        assert_eq!(percent_decode("rust+search%20engine%21"), "rust search engine!");
+        assert_eq!(
+            percent_decode("rust+search%20engine%21"),
+            "rust search engine!"
+        );
     }
 
     #[test]

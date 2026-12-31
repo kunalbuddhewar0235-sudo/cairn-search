@@ -9,14 +9,38 @@ use cairn_search::index::DocProvenance;
 
 fn build_corpus(engine: &mut CairnEngine, n_docs: usize) {
     let topics = [
-        ("rust", "systems programming memory safety ownership borrowing compiler cargo"),
-        ("browser", "rendering layout flexbox grid painting compositing javascript dom"),
-        ("android", "arm64 native activity vulkan surface touch input lifecycle memory"),
-        ("search", "inverted index bm25f pagerank ranking retrieval stemmer tokenization"),
-        ("gaming", "webgl canvas frame pacing fps animation latency shader textures"),
-        ("security", "tls rustls cookies cors csp samesite httponly origin isolation"),
-        ("adblock", "filter easylist ublock tracker cosmetic domain regex allowlist"),
-        ("storage", "wal snapshot compaction caching etag persistence migration backup"),
+        (
+            "rust",
+            "systems programming memory safety ownership borrowing compiler cargo",
+        ),
+        (
+            "browser",
+            "rendering layout flexbox grid painting compositing javascript dom",
+        ),
+        (
+            "android",
+            "arm64 native activity vulkan surface touch input lifecycle memory",
+        ),
+        (
+            "search",
+            "inverted index bm25f pagerank ranking retrieval stemmer tokenization",
+        ),
+        (
+            "gaming",
+            "webgl canvas frame pacing fps animation latency shader textures",
+        ),
+        (
+            "security",
+            "tls rustls cookies cors csp samesite httponly origin isolation",
+        ),
+        (
+            "adblock",
+            "filter easylist ublock tracker cosmetic domain regex allowlist",
+        ),
+        (
+            "storage",
+            "wal snapshot compaction caching etag persistence migration backup",
+        ),
     ];
     for i in 0..n_docs {
         let (topic, words) = topics[i % topics.len()];

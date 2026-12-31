@@ -1,7 +1,7 @@
 //! Pure-Rust XML Sitemap and Sitemap Index parser (`<urlset>` and `<sitemapindex>`).
 
 use crate::html::decode_entities;
-use crate::http_client::{fetch, HttpConfig};
+use crate::http_client::{HttpConfig, fetch};
 use crate::url::ParsedUrl;
 
 const MAX_SITEMAP_URLS: usize = 2_000;
@@ -155,6 +155,9 @@ mod tests {
 
         let idx = r#"<sitemapindex><sitemap><loc>https://example.com/s1.xml</loc></sitemap></sitemapindex>"#;
         let parsed_idx = parse_sitemap_xml(idx);
-        assert_eq!(parsed_idx.nested_sitemaps, vec!["https://example.com/s1.xml"]);
+        assert_eq!(
+            parsed_idx.nested_sitemaps,
+            vec!["https://example.com/s1.xml"]
+        );
     }
 }

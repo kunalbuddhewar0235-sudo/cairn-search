@@ -170,7 +170,11 @@ impl SpellIndex {
             let mut seen = HashSet::new();
             let first_tri = {
                 let mut chs = p.chars();
-                [chs.next().unwrap(), chs.next().unwrap(), chs.next().unwrap()]
+                [
+                    chs.next().unwrap(),
+                    chs.next().unwrap(),
+                    chs.next().unwrap(),
+                ]
             };
             if let Some(bucket) = self.trigrams.get(&first_tri) {
                 for w in bucket {
@@ -192,7 +196,12 @@ impl SpellIndex {
     }
 }
 
-fn update_best<'a>(best: &mut Option<(&'a str, usize, u32)>, word: &'a str, dist: usize, freq: u32) {
+fn update_best<'a>(
+    best: &mut Option<(&'a str, usize, u32)>,
+    word: &'a str,
+    dist: usize,
+    freq: u32,
+) {
     match *best {
         None => *best = Some((word, dist, freq)),
         Some((_, bd, bf)) => {
@@ -218,7 +227,9 @@ mod tests {
     #[test]
     fn bktree_suggests_and_autocompletes() {
         let mut idx = SpellIndex::new();
-        for w in ["crawler", "crawler", "crawler", "ranking", "rust", "search", "browser", "sitemap"] {
+        for w in [
+            "crawler", "crawler", "crawler", "ranking", "rust", "search", "browser", "sitemap",
+        ] {
             idx.insert(w);
         }
         assert_eq!(idx.suggest("cralwer").as_deref(), Some("crawler"));

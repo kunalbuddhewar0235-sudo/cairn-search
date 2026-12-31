@@ -271,9 +271,18 @@ mod tests {
     #[test]
     fn evaluates_math_and_units_safely() {
         assert_eq!(compute_instant_answer("2 + 2 * 10").unwrap().result, "22");
-        assert_eq!(compute_instant_answer("sqrt(144) + 2^3").unwrap().result, "20");
-        assert_eq!(compute_instant_answer("100 c to f").unwrap().result, "212 °F");
-        assert_eq!(compute_instant_answer("10 km to mi").unwrap().result, "6.213712 mi");
+        assert_eq!(
+            compute_instant_answer("sqrt(144) + 2^3").unwrap().result,
+            "20"
+        );
+        assert_eq!(
+            compute_instant_answer("100 c to f").unwrap().result,
+            "212 °F"
+        );
+        assert_eq!(
+            compute_instant_answer("10 km to mi").unwrap().result,
+            "6.213712 mi"
+        );
         assert!(compute_instant_answer("1 / 0").is_none());
         assert!(compute_instant_answer("rust search").is_none());
     }

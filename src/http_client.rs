@@ -30,6 +30,8 @@ pub struct HttpConfig {
     pub enable_openssl_tls: bool,
     /// When true, refuse connections to loopback, private, link-local, or unspecified IPs.
     pub block_private_ips: bool,
+    /// Optional custom request headers (e.g. `X-Subscription-Token` for Brave Search API).
+    pub extra_headers: Vec<(String, String)>,
 }
 
 impl Default for HttpConfig {
@@ -42,6 +44,7 @@ impl Default for HttpConfig {
             max_redirects: 5,
             enable_openssl_tls: true,
             block_private_ips: false,
+            extra_headers: Vec::new(),
         }
     }
 }
@@ -133,13 +136,23 @@ pub fn fetch_conditional(
             .find(|a| !config.block_private_ips || !is_private_or_local_ip(a.ip()))
             .ok_or_else(|| {
                 if config.block_private_ips {
-                    format!("refusing to connect to private/local host {}", current.origin())
+                    format!(
+                        "refusing to connect to private/local host {}",
+                        current.origin()
+                    )
                 } else {
                     format!("no socket address found for {}", current.host)
                 }
             })?;
 
         let mut extra_headers = String::new();
+        for (k, v) in &config.extra_headers {
+            let k_ok = !k.is_empty() && !k.bytes().any(|b| b <= 0x20 || b == b':' || b >= 0x7f);
+            let v_ok = !v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0);
+            if k_ok && v_ok {
+                extra_headers.push_str(&format!("{k}: {v}\r\n"));
+            }
+        }
         if let Some(etag) = &cond.if_none_match {
             extra_headers.push_str(&format!("If-None-Match: {}\r\n", etag.trim()));
         }
@@ -206,6 +219,7 @@ fn send_http_tcp(
 ) -> Result<Vec<u8>, String> {
     let mut stream = TcpStream::connect_timeout(&addr, config.timeout)
         .map_err(|e| format!("connect failed for {}: {e}", url.origin()))?;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(config.timeout));
     let _ = stream.set_write_timeout(Some(config.timeout));
 
@@ -226,9 +240,9 @@ fn send_https(
     request: &[u8],
     config: &HttpConfig,
 ) -> Result<Vec<u8>, String> {
-    use std::sync::{Arc, OnceLock};
     use rustls::pki_types::ServerName;
     use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+    use std::sync::{Arc, OnceLock};
 
     static TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     let tls_cfg = TLS_CONFIG.get_or_init(|| {
@@ -238,19 +252,24 @@ fn send_https(
             ClientConfig::builder_with_provider(Arc::new(
                 rustls::crypto::aws_lc_rs::default_provider(),
             ))
-                .with_safe_default_protocol_versions()
-                .expect("default TLS protocol versions should be valid")
-                .with_root_certificates(root_store)
-                .with_no_client_auth(),
+            .with_safe_default_protocol_versions()
+            .expect("default TLS protocol versions should be valid")
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
         )
     });
 
-    let sni = url.host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let sni = url
+        .host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
     let server_name = ServerName::try_from(sni.clone())
         .map_err(|e| format!("invalid TLS server name '{sni}': {e}"))?;
 
     let tcp = TcpStream::connect_timeout(&addr, config.timeout)
         .map_err(|e| format!("TLS connect failed for {}: {e}", url.origin()))?;
+    let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(config.timeout));
     let _ = tcp.set_write_timeout(Some(config.timeout));
 
@@ -304,7 +323,9 @@ fn send_https_via_openssl(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("HTTPS requires system openssl binary (or --features rustls-tls): {e}"))?;
+        .map_err(|e| {
+            format!("HTTPS requires system openssl binary (or --features rustls-tls): {e}")
+        })?;
 
     let req_bytes = request.to_vec();
     let max_total = config.max_body_bytes + MAX_HEADER_BYTES;
@@ -513,7 +534,10 @@ pub fn decode_chunked(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String>
         if out.len() >= max_bytes {
             break;
         }
-        pos = pos.saturating_add(chunk_len).saturating_add(2).min(input.len());
+        pos = pos
+            .saturating_add(chunk_len)
+            .saturating_add(2)
+            .min(input.len());
     }
     Ok(out)
 }
@@ -534,10 +558,20 @@ mod tests {
 
     #[test]
     fn private_ip_detection_blocks_ssrf_ranges() {
-        assert!(is_private_or_local_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
-        assert!(is_private_or_local_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
-        assert!(is_private_or_local_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
-        assert!(is_private_or_local_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
-        assert!(!is_private_or_local_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
+        assert!(is_private_or_local_ip(IpAddr::V4(Ipv4Addr::new(
+            127, 0, 0, 1
+        ))));
+        assert!(is_private_or_local_ip(IpAddr::V4(Ipv4Addr::new(
+            169, 254, 169, 254
+        ))));
+        assert!(is_private_or_local_ip(IpAddr::V4(Ipv4Addr::new(
+            10, 0, 0, 5
+        ))));
+        assert!(is_private_or_local_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 168, 1, 1
+        ))));
+        assert!(!is_private_or_local_ip(IpAddr::V4(Ipv4Addr::new(
+            93, 184, 216, 34
+        ))));
     }
 }
